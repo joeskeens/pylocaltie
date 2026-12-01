@@ -278,11 +278,9 @@ def get_vdif_stats_fast(path, thread, num_channels=None, frames_per_sec=None):
 
 @njit(cache=True)
 def iq_thres_map(sample, bits_per_sample):
-    if bits_per_sample == 2:
-        return np.int8(2 * np.int8(sample) - 3)
-    if bits_per_sample == 1 and sample == 0:
-        return np.int8(-1)
-    return np.int8(1)
+    # VDIF offset binary, mid-rise: code k -> 2k - (2^n - 1), in half-LSB units
+    # n=1: +-1; n=2: {-3,-1,1,3}; n=8: +-1..+-255
+    return np.int16(2 * np.int16(sample) - ((np.int16(1) << bits_per_sample) - 1))
 
 @njit(cache=True)
 def unpack_vdif_chunk(buf, start, buf_len, target_thread,
@@ -295,8 +293,8 @@ def unpack_vdif_chunk(buf, start, buf_len, target_thread,
     until samples_per_chunk samples are collected or the buffer is exhausted.
     Returns (i_out, q_out, bytes_consumed).
     """
-    i_out = np.empty(samples_per_chunk, dtype=np.int8)
-    q_out = np.empty(samples_per_chunk, dtype=np.int8)
+    i_out = np.empty(samples_per_chunk, dtype=np.int16)
+    q_out = np.empty(samples_per_chunk, dtype=np.int16)
     s = 0
     pos = start
     while s < samples_per_chunk and pos + header_size <= buf_len:
@@ -338,7 +336,7 @@ def unpack_vdif_chunk(buf, start, buf_len, target_thread,
                     val_q = iq_thres_map(code_q, bps_component)
                     word >>= np.uint32(bps_component)
                 else:
-                    val_q = np.int8(0.0)
+                    val_q = np.int16(0)
                 bits_left -= bits_per_sample
 
                 if chan_mask[chan]:

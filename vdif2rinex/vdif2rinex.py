@@ -971,6 +971,7 @@ def process_vdif(vdif_files, vdif_files_dual, output_files, satellites, rc_dir, 
 
         vdif_file_end = os.path.basename(vdif_file_handle)
         print(f'processing file {vdif_file_end}')
+        print(vdif_stats)
 
         # get VDIF file setup
         sample_rate = (vdif_stats.frames_per_sec * vdif_stats.data_bytes_per_frame * 8) \
@@ -1078,7 +1079,7 @@ def process_vdif(vdif_files, vdif_files_dual, output_files, satellites, rc_dir, 
                             IS_COMPLEX, samples_per_chunk, header_size, word_size, vdif_stats.num_channels, chan_mask)
                     consumed_dual += bytes_read
                     if consumed_dual >= total_bytes_dual: break
-                print(vdif_stats)
+
                 soft_bits_rc, hard_bits_rc, model = \
                         track(combine_q, f_sky, np.array(i_out,dtype=int), np.array(q_out,dtype=int), source, rc_dir, vdif_stats, \
                         sample_rate, f_IF, acq_cadence, store_handle, antenna_handle, aided, model, time_start+np.timedelta64(chunk_num, 's'), \
@@ -1922,6 +1923,7 @@ def track(is_complex, f_sky, i_out, q_out, source, rc_dir, vdif_stats, sample_ra
                     t_acq_end += best_offset*code_period 
 
             if C_N0_init < 40 and C_N0_end < 40:
+                exit()
                 continue # no detection of the ranging code -- go to next one
 
             t_0 = t_acq_init * chip_rate
@@ -1938,6 +1940,7 @@ def track(is_complex, f_sky, i_out, q_out, source, rc_dir, vdif_stats, sample_ra
             phi_0 = np.angle(S_prompt_init)
             phi_0_hold = phi_0
             C_N0 = C_N0_init
+            print(f'prn: {prn}')
             print(f'starting state: t_0 = {t_0}, t_dot = {t_dot}, phi_0 = {phi_0}, f_D = {f_D}, f_D_dot = {f_D_dot}, C_N0 = {C_N0}')
         else:
             # use model from previous iteration to initiate tracking in this iteration
@@ -1997,21 +2000,25 @@ def track(is_complex, f_sky, i_out, q_out, source, rc_dir, vdif_stats, sample_ra
         #
         ## Analytic signal PSD, zoomed to signal band
         ##bw_plot = 128e6
-        #ax_psd_bb.psd(analytic_signal, NFFT=min(4096, len(analytic_signal)),
+        #Pxx_bb, f_bb = ax_psd_bb.psd(analytic_signal, NFFT=min(4096, len(analytic_signal)),
         #              Fs=sample_rate, scale_by_freq=True)
         #ax_psd_bb.set_xlim(0, sample_rate/2)
         ##ax_psd_bb.set_xlim(15.02e6, 17.02e6)
-        #ax_psd_bb.set_ylim(-80, -60)
+        ##ax_psd_bb.set_ylim(-80, -60)
+        #ref = 10*np.log10(np.median(Pxx_bb))
+        #ax_psd_bb.set_ylim(ref - 10, ref + 10)
         #ax_psd_bb.set_title(f'{source} {ranging_code} analytic')
         #ax_psd_bb.set_xlabel('Frequency (Hz)')
         #ax_psd_bb.set_ylabel('PSD (dB-Hz)')
         #
         ## Original real signal PSD
-        #ax_psd_real.psd(np.array(i_out, dtype=np.float64), NFFT=min(4096, len(i_out)),
+        #Pxx_real, f_real = ax_psd_real.psd(np.array(i_out, dtype=np.float64), NFFT=min(4096, len(i_out)),
         #                Fs=sample_rate, scale_by_freq=True)
         #ax_psd_real.set_xlim(0, sample_rate/2)
+        #ref_real = 10*np.log10(np.median(Pxx_real))
+        #ax_psd_real.set_ylim(ref_real - 10, ref_real + 10)
         ##ax_psd_real.set_xlim(15.02e6, 17.02e6)
-        #ax_psd_real.set_ylim(-80, -60)
+        ##ax_psd_real.set_ylim(-80, -60)
         #ax_psd_real.set_title(f'{source} {ranging_code} real (I)')
         #ax_psd_real.set_xlabel('Frequency (Hz)')
         #ax_psd_real.set_ylabel('PSD (dB-Hz)')
@@ -2019,6 +2026,7 @@ def track(is_complex, f_sky, i_out, q_out, source, rc_dir, vdif_stats, sample_ra
         #fig_psd.tight_layout()
         #fig_psd.savefig(f'psd_diag_{source}_{ranging_code}.png')
         #plt.close(fig_psd)
+        #exit(0)
 
         #fig_psd, ax_psd = plt.subplots(1, 1, dpi=300, figsize=(5, 4))
         #

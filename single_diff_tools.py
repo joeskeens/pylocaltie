@@ -13995,7 +13995,7 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
         times_gps = antenna_handle.times_gps
         time_deltas_full = (times_gps - times_gps[0])/np.timedelta64(1, 's')
         full_time_hr = np.round(time_deltas_full[-1]/3600) 
-        interval_hr = int(np.ceil(full_time_hr/8))*2 
+        interval_hr = int(np.ceil(full_time_hr/8)) 
         #  plot elevation and azimuth 
         plt.figure(figsize=(10, 6))
         plt.plot(times_gps, antenna_handle.elev_arr, marker='x', linestyle='None', color='b', label='elevation') 
@@ -14316,7 +14316,7 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
         
         time_deltas_full = (times_gps - times_gps[0])/np.timedelta64(1, 's')
         full_time_hr = np.round(time_deltas_full[-1]/3600) 
-        interval_hr = int(np.ceil(full_time_hr/8))*2 
+        interval_hr = int(np.ceil(full_time_hr/8)) 
         if interval_hr ==0: interval_hr = 1 
         
         # print baseline-specific quantities
