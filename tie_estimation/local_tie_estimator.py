@@ -314,6 +314,14 @@ def add_args_to_parser(parser_in):
                          help="With --antenna_covariance, also estimate the scale of the SNR term (GNSS: per antenna; VLBI: one "
                               "fringe formal error scale per observable)",
                          )
+    parser.add_argument("--correlated_ref_clock",
+                         action="store_true",
+                         default=False,
+                         help="With --stochastic_clock and --antenna_covariance, estimate the reference antenna's own phase clock "
+                              "PSDs (RW, IRW) as the cross-covariance of the relative clocks they share (a three-cornered hat). Needs "
+                              "at least three independent clock processes (linked clocks count once); otherwise the relative clocks "
+                              "keep independent priors. The reference range clock PSDs stay at zero",
+                         )
     parser.add_argument("--stochastic_clock",
                          action="store_true",
                          default=False,
@@ -3169,6 +3177,9 @@ if __name__ == '__main__':
         raise ValueError('--antenna_covariance cannot be combined with covariance kernels')
     if args.antenna_cov_snr_scale and not args.antenna_covariance:
         raise ValueError('--antenna_cov_snr_scale requires --antenna_covariance')
+    if args.correlated_ref_clock and not (args.antenna_covariance and args.stochastic_clock):
+        raise ValueError('--correlated_ref_clock requires --antenna_covariance and --stochastic_clock')
+    store_handle.correlated_ref_clock = args.correlated_ref_clock
     if args.trop_poly_length > 0:
         store_handle.estimate_trop = True
 

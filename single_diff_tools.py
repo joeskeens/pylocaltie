@@ -13574,6 +13574,176 @@ def clock_process_rows(store_handle, antenna_handle, ref_handle, clock_values, p
     """ Compressed clock pseudo-observation residuals S u (n-1 rows), see clock_process_operator """
     return clock_process_operator(store_handle, antenna_handle, ref_handle, phase)['S'] @ clock_values
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Correlated reference clock (--correlated_ref_clock). Clocks are estimated relative to the reference, u_a = x_a - x_r,
+# so every relative clock carries the reference's clock-like noise. With three or more independent clock processes it
+# is identifiable as the covariance between the relative clocks (a three-cornered hat, Gray & Allan 1974): the
+# increments du of all non-reference clocks of one type (range or phase) have the joint prior
+#       Cov(du) = blockdiag_a( Sigma_a(own PSDs of a) ) + Sigma_ref(reference PSDs, on every pair of antennas),
+# with the reference PSDs held on the reference handle's (phase_)clock_psd_rw/irw. The marginal prior of each relative
+# clock keeps its form (own + reference, as clock_psd_pair adds them); only the cross-covariance is new. The state
+# vector and the observation equations are unchanged. The clock process rows are those of one joint whitening
+# S = L^-1 D (L L' = Cov(du), D the per-antenna differences stacked), split into each antenna's row slot: L is lower
+# triangular in the stacking order, so the slots keep their row counts and positions in the residual vector.
+# The joint prior is used only while the reference PSDs are positive and at least two non-reference antennas carry
+# their own clock process of that type; otherwise every clock keeps its independent prior (clock_process_operator).
+# The reference process's IRW datum is the first clock epoch of the antennas involved (each antenna's own IRW keeps
+# its own first epoch). The reference RW increments are independent on the union of the antennas' epoch grids (dt - D/6
+# per union interval) and are summed over the union intervals each antenna's interval spans, so the joint covariance is
+# positive definite on any grids and identical to clock_process_operator's on a common grid.
+# ---------------------------------------------------------------------------------------------------------------------
+REF_CLOCK_PSD_FLOOR = {'rw': 1e-2, 'irw': 1e-3} # ps^2/hr, ps^2/hr^3 (as the phase clock floors of the LS-VCE)
+
+def reference_clock_psd(ref_handle, phase=False):
+    """ (rw, irw) PSDs [ps^2/hr, ps^2/hr^3] of the reference antenna's own (phase) clock process (0 by default) """
+    if ref_handle is None:
+        return 0.0, 0.0
+    prefix = 'phase_clock_psd' if phase else 'clock_psd'
+    return float(getattr(ref_handle, prefix + '_rw', 0.0) or 0.0), float(getattr(ref_handle, prefix + '_irw', 0.0) or 0.0)
+
+def correlated_clock_antennas(antenna_handles, ref_handle, phase=False):
+    """ Non-reference antennas with a (phase) clock process of their own, in antenna order (the joint stacking order) """
+    return [handle for handle in antenna_handles if handle is not ref_handle and not clock_follows(handle, phase)]
+
+def correlated_clock_possible(store_handle, antenna_handles, ref_handle, phase=False):
+    """ --correlated_ref_clock and at least three independent (phase) clock processes, the reference included """
+    return bool(getattr(store_handle, 'correlated_ref_clock', False)) and bool(store_handle.stochastic_clock) \
+           and ref_handle is not None and len(correlated_clock_antennas(antenna_handles, ref_handle, phase)) >= 2
+
+def correlated_clock_active(store_handle, antenna_handles, ref_handle, phase=False):
+    """ The joint (correlated) clock prior is in use for this clock type: possible and reference PSDs positive """
+    if not correlated_clock_possible(store_handle, antenna_handles, ref_handle, phase):
+        return False
+    return any(psd > 0 for psd in reference_clock_psd(ref_handle, phase))
+
+def _clock_intervals(store_handle, times):
+    """ Interval starts/ends [s from the first epoch], dt and the RW cofactor dt - D/6 of a clock epoch grid (as in
+        clock_process_operator) """
+    times = np.asarray(times)
+    times_sec = (times - times[0])/np.timedelta64(1, 's') if len(times) > 0 else np.zeros(0)
+    dt = np.diff(times_sec)
+    durations = np.array([store_handle.duration_dict[time] for time in times[1:]], dtype=float)
+    durations[dt - durations < 0] = 0 # sometimes in VLBI we have measurements with a shifted reference time
+    g_rw = dt - durations/6
+    g_rw[g_rw <= 0] = dt[g_rw <= 0]
+    return times_sec, dt, g_rw
+
+def _irw_increment_covariance(starts_a, ends_a, starts_b, ends_b):
+    """ Cov(db_a, db_b)/q of IRW increments over intervals [s, e] [s] (datum: b = c = 0 at t = 0), from
+        R(t1, t2) = min^2 (3 max - min)/6 """
+    def kernel(x, y):
+        lo, hi = np.minimum.outer(x, y), np.maximum.outer(x, y)
+        return lo**2*(3*hi - lo)/6
+    return kernel(ends_a, ends_b) - kernel(ends_a, starts_b) - kernel(starts_a, ends_b) + kernel(starts_a, starts_b)
+
+def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False):
+    """ Joint whitening of the (phase) clock process rows of all non-reference antennas with a reference clock process
+        (see the block comment above). Returns a dict with
+            antennas    the antennas in stacking order
+            S           (sum k_a, sum n_a) joint rows, L^-1 D
+            row_ranges  (start, stop) of each antenna's rows in S,  col_ranges  of its clock samples in the stacked u
+            chol        L,  Q_own  [(row range, own block [m^2])],  Q_ref  (sum k_a, sum k_a) reference part [m^2]
+    """
+    antennas = correlated_clock_antennas(antenna_handles, ref_handle, phase)
+    ref_rw, ref_irw = reference_clock_psd(ref_handle, phase)
+    grids = [np.asarray(handle.phase_clock_times if phase else handle.clock_times) for handle in antennas]
+    own = [(handle.phase_clock_psd_rw, handle.phase_clock_psd_irw) if phase else (handle.clock_psd_rw, handle.clock_psd_irw)
+           for handle in antennas]
+    key = (bool(phase), ref_rw, ref_irw, tuple((id(handle), float(psd[0]), float(psd[1]), len(times), hash(times.tobytes()))
+                                               for handle, psd, times in zip(antennas, own, grids)))
+    cache = store_handle.__dict__.setdefault('_joint_clock_op_cache', {})
+    if key in cache:
+        return cache[key]
+    if len(cache) > 4:
+        cache.clear()
+
+    t0 = min(times[0] for times in grids if len(times) > 0)
+    starts, ends, g_rws, row_ranges, col_ranges, own_blocks = [], [], [], [], [], []
+    row = col = 0
+    for times, (own_rw, own_irw) in zip(grids, own):
+        times_sec, dt, g_rw = _clock_intervals(store_handle, times)
+        k = len(dt)
+        offset = (times[0] - t0)/np.timedelta64(1, 's') if len(times) > 0 else 0.0
+        starts.append(times_sec[:-1] + offset)
+        ends.append(times_sec[1:] + offset)
+        g_rws.append(g_rw)
+        block = np.diag(own_rw*g_rw/FACTOR_RW)
+        if own_irw > 0 and k > 0:
+            block = block + own_irw/FACTOR_IRW*_irw_increment_covariance(times_sec[:-1], times_sec[1:], times_sec[:-1], times_sec[1:])
+        own_blocks.append(block)
+        row_ranges.append((row, row + k))
+        col_ranges.append((col, col + len(times)))
+        row += k
+        col += len(times)
+
+    n_rows, n_cols = row, col
+    # reference RW: independent increments on the union of the antennas' epochs (cofactor dt - D/6 per union interval),
+    # summed over the union intervals each antenna interval spans -- positive semi-definite by construction, and the
+    # operator's own diag(dt - D/6) on identical grids
+    union = np.unique(np.concatenate(grids))
+    _, _, g_union = _clock_intervals(store_handle, union)
+    aggregate = np.zeros((n_rows, len(g_union)))
+    for times, (r0, r1) in zip(grids, row_ranges):
+        first = np.searchsorted(union, times[:-1])
+        last = np.searchsorted(union, times[1:])
+        for k in range(r1 - r0):
+            aggregate[r0 + k, first[k]:last[k]] = 1.0
+    Q_ref = ref_rw/FACTOR_RW*((aggregate*g_union) @ aggregate.T)
+    if ref_irw > 0: # the IRW covariance of point samples is exact on any grids
+        starts_all, ends_all = np.concatenate(starts), np.concatenate(ends)
+        Q_ref = Q_ref + ref_irw/FACTOR_IRW*_irw_increment_covariance(starts_all, ends_all, starts_all, ends_all)
+
+    Sigma = Q_ref.copy()
+    diff_op = np.zeros((n_rows, n_cols))
+    for (r0, r1), (c0, c1), block in zip(row_ranges, col_ranges, own_blocks):
+        Sigma[r0:r1, r0:r1] += block
+        k = r1 - r0
+        diff_op[r0 + np.arange(k), c0 + np.arange(k)] = -1.0
+        diff_op[r0 + np.arange(k), c0 + np.arange(k) + 1] = 1.0
+    chol = np.linalg.cholesky(Sigma)
+    op = dict(antennas=antennas, S=solve_triangular(chol, diff_op, lower=True), row_ranges=row_ranges, col_ranges=col_ranges,
+              chol=chol, Q_own=list(zip(row_ranges, own_blocks)), Q_ref=Q_ref)
+    cache[key] = op
+    return op
+
+def joint_clock_whitened_cofactors(op):
+    """ Whitened cofactors L^-1 Q L^-T [-] of each antenna's own block and of the reference part of a joint clock
+        operator (they sum to the identity), for the LS-VCE of the antenna-based covariance """
+    if 'A_own' in op:
+        return op
+    chol, n_rows = op['chol'], op['chol'].shape[0]
+    def whiten(Q):
+        left = solve_triangular(chol, Q, lower=True)
+        return solve_triangular(chol, left.T, lower=True).T
+    A_own = []
+    for (r0, r1), block in op['Q_own']:
+        Q = np.zeros((n_rows, n_rows))
+        Q[r0:r1, r0:r1] = block
+        A_own.append(whiten(Q))
+    op.update(A_own=A_own, A_ref=whiten(op['Q_ref']))
+    return op
+
+def initialize_reference_clock_psd(store_handle, antenna_handles, ref_handle, phase=True):
+    """ Start the reference (phase) clock PSDs of --correlated_ref_clock: half the smallest own PSD of the non-reference
+        clocks, taken from each of them, so that every relative clock's marginal prior is unchanged. Done once, when
+        the reference PSDs are still zero. Returns True when it initialized them. """
+    if not correlated_clock_possible(store_handle, antenna_handles, ref_handle, phase) \
+            or any(psd > 0 for psd in reference_clock_psd(ref_handle, phase)):
+        return False
+    prefix = 'phase_clock_psd' if phase else 'clock_psd'
+    antennas = correlated_clock_antennas(antenna_handles, ref_handle, phase)
+    floors = {'rw': 1e-2, 'irw': 1e-3 if phase else 1e-4}
+    for comp in ('rw', 'irw'):
+        start = 0.5*min(getattr(handle, prefix + '_' + comp) for handle in antennas)
+        start = max(start, REF_CLOCK_PSD_FLOOR[comp])
+        setattr(ref_handle, prefix + '_' + comp, start)
+        for handle in antennas:
+            setattr(handle, prefix + '_' + comp, max(getattr(handle, prefix + '_' + comp) - start, floors[comp]))
+    print(f'correlated reference clock: {ref_handle.antenna_name} {"phase " if phase else ""}clock PSDs started at '
+          f'rw {getattr(ref_handle, prefix + "_rw"):.4g} ps^2/hr, irw {getattr(ref_handle, prefix + "_irw"):.4g} ps^2/hr^3 '
+          f'(taken from the {len(antennas)} relative clocks)')
+    return True
+
 def union_of_slices(array, *slices):
     """ Get an array with indices from union of multiple slice objects """
     indices = set()
@@ -15320,8 +15490,9 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
                         q_baseline = baseline_handle.q_range*1e12/const.c
 
             if q_baseline is None: continue
-            phi_rw = antenna_handle.clock_psd_rw/3600   #(1e24/(const.c**2*FACTOR_RW)) # ps^2/s
-            phi_irw = antenna_handle.clock_psd_irw/3600**3  #(1e24/(const.c**2*FACTOR_IRW)) # ps^2/s^3
+            prefix = 'phase_clock_psd' if phase_delay else 'clock_psd'
+            phi_rw  = getattr(antenna_handle, prefix + '_rw')/3600
+            phi_irw = getattr(antenna_handle, prefix + '_irw')/3600**3
             exp_len_sec = (antenna_handle.times_gps[-1] - antenna_handle.times_gps[0])/np.timedelta64(1, 's')
             #delta_t = np.mean(np.diff((antenna_handle.times_gps-antenna_handle.times_gps[0])/np.timedelta64(1,'s'))) # meas interval
             #times_sec = np.arange(exp_len_sec)+1
@@ -18863,6 +19034,10 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
     estimate_scale = bool(getattr(store_handle, 'antenna_cov_snr_scale', False))
     if not hasattr(store_handle, 'antenna_scale_held'):
         store_handle.antenna_scale_held = set()
+    if phase_delay is True and not no_PSD and store_handle.stochastic_clock:
+        # --correlated_ref_clock: the reference phase clock PSDs are estimated here (the range ones stay held at zero:
+        # the range data cannot separate them)
+        initialize_reference_clock_psd(store_handle, antenna_handles, ref_handle, phase=True)
 
     prev = None
     for n_iter in range(max_iter):
@@ -18941,7 +19116,32 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
             pseudo, row = [], n_data
         known = np.arange(row if not no_PSD else n_data, m)
         if not no_PSD:
+            # --correlated_ref_clock: the clock rows of a type form one jointly whitened block; its components are each
+            # antenna's own PSDs and the reference PSDs (whitened cofactors L^-1 Q L^-T, summing to the identity)
+            joint_types = set()
+            if store_handle.stochastic_clock and len(pseudo) > 0:
+                slots = {(id(target[0]), target[1]): np.arange(start, start + n_rows)
+                         for label, comp, target, start, n_rows in pseudo if comp == 'clock'}
+                for phase_clock in ([False] if phase_only is False else []) + ([True] if phase_delay is True else []):
+                    if not correlated_clock_active(store_handle, antenna_handles, ref_handle, phase_clock):
+                        continue
+                    joint_op = joint_clock_whitened_cofactors(joint_clock_operator(store_handle, antenna_handles, ref_handle, phase_clock))
+                    if any((id(handle), phase_clock) not in slots for handle in joint_op['antennas']):
+                        continue
+                    rows_joint = np.concatenate([slots[(id(handle), phase_clock)] for handle in joint_op['antennas']])
+                    def embed(A, rows_joint=rows_joint):
+                        n_joint = len(rows_joint)
+                        return scipy_sparse.coo_matrix((A.ravel(), (np.repeat(rows_joint, n_joint), np.tile(rows_joint, n_joint))),
+                                                       shape=(m, m)).tocsr()
+                    type_text = 'phase ' if phase_clock else ''
+                    for handle, A in zip(joint_op['antennas'], joint_op['A_own']):
+                        add_component(f'{handle.antenna_name} {type_text}clock PSD factor', 'clock', (handle, phase_clock), embed(A), 1.0, True)
+                    add_component(f'{ref_handle.antenna_name} reference {type_text}clock PSD factor', 'clock_ref', (ref_handle, phase_clock),
+                                  embed(joint_op['A_ref']), 1.0, True)
+                    joint_types.add(phase_clock)
             for label, comp, target, start, n_rows in pseudo:
+                if comp == 'clock' and target[1] in joint_types:
+                    continue
                 if n_rows > 0:
                     rows = np.arange(start, start + n_rows)
                     add_component(label + ' PSD factor', comp, target, scipy_sparse.csr_matrix((np.ones(n_rows), (rows, rows)), shape=(m, m)), 1.0, True)
@@ -19004,7 +19204,7 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
             value = new_values[label]
             if comp in ('scale', 'floor'):
                 setattr(target[0], f'noise_{comp}_{target[1]}', value)
-            elif comp == 'clock':
+            elif comp in ('clock', 'clock_ref'): # clock_ref: the reference's own PSDs (--correlated_ref_clock)
                 antenna_handle, phase_clock = target
                 prefix = 'phase_clock_psd' if phase_clock else 'clock_psd'
                 old_rw = getattr(antenna_handle, prefix + '_rw')
@@ -19021,7 +19221,7 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
         print_antenna_noise(store_handle, [antenna_handles[idx] for idx in np.unique(layout['ants'])], noise_types)
         for label, value in applied.items():
             target = components[index[label]][2]
-            if components[index[label]][1] == 'clock':
+            if components[index[label]][1] in ('clock', 'clock_ref'):
                 prefix = 'phase_clock_psd' if target[1] else 'clock_psd'
                 psd_text = f'rw {getattr(target[0], prefix + "_rw"):.4g} ps^2/hr, irw {getattr(target[0], prefix + "_irw"):.4g} ps^2/hr^3'
             else:
@@ -19365,48 +19565,68 @@ def calc_residuals(state, ref_antenna, baselines, store_handle, antenna_handles,
             if ref_antenna == antenna_handle.antenna_name:
                 ref_handle = antenna_handle
 
+        def range_clock_stochastic(antenna_handle):
+            clock_samples = antenna_handle.clock_samples.copy()
+            if antenna_handle.ppp_clock_active:
+                antenna_handle.interp_ppp_clock(antenna_handle.clock_times)
+                clock_samples -= antenna_handle.ppp_clock_samples
+            if store_handle.global_linear_clock is True or store_handle.global_quadratic_clock is True:
+                clock_state_global = clock_states[antenna_handle.range_clock_idxs][:idx_start]
+                clock_global = sample_global_poly_at_interval(clock_state_global, antenna_handle.clock_times,\
+                        antenna_handle.times_gps[0], antenna_handle.times_gps[-1])
+                return clock_samples-clock_global
+            return clock_samples
+
+        def phase_clock_stochastic(antenna_handle):
+            phase_clock_samples = antenna_handle.phase_clock_samples.copy()
+
+            if antenna_handle.ppp_clock_active:
+                antenna_handle.interp_ppp_clock(antenna_handle.phase_clock_times)
+                phase_clock_samples -= antenna_handle.ppp_clock_samples
+
+            if antenna_handle.grdel_clock_active is True:
+                # A priori clock variation frozen from the group delay solution.
+                # NB the PSD that LS-VCE fits after this change is the spectrum of
+                # (true clock - group delay estimate of it), dominated by group
+                # delay estimation error rather than maser physics.  Do not report
+                # it as a clock PSD; the check that still matters is
+                # sqrt(Phi*dt) << lambda.
+                antenna_handle.interp_grdel_clock(antenna_handle.phase_clock_times)
+                phase_clock_samples -= antenna_handle.grdel_clock_samples
+
+            if store_handle.global_linear_clock is True or store_handle.global_quadratic_clock is True:
+                phase_clock_state_global = phase_clock_states[antenna_handle.phase_clock_idxs][:idx_start]
+                phase_clock_global = sample_global_poly_at_interval(phase_clock_state_global, antenna_handle.phase_clock_times,\
+                        antenna_handle.times_gps[0], antenna_handle.times_gps[-1])
+                return phase_clock_samples-phase_clock_global
+            return phase_clock_samples
+
+        # --correlated_ref_clock: rows of the joint whitening of all relative clocks of a type, by antenna
+        joint_rows = {}
+        for phase_clock, used in ((False, phase_only is False), (True, phase_delay is True)):
+            if used and correlated_clock_active(store_handle, antenna_handles, ref_handle, phase_clock):
+                joint_op = joint_clock_operator(store_handle, antenna_handles, ref_handle, phase_clock)
+                stochastic_fcn = phase_clock_stochastic if phase_clock else range_clock_stochastic
+                rows_all = joint_op['S'] @ np.concatenate([stochastic_fcn(handle) for handle in joint_op['antennas']])
+                joint_rows[phase_clock] = {id(handle): rows_all[r0:r1] for handle, (r0, r1)
+                                           in zip(joint_op['antennas'], joint_op['row_ranges'])}
+
         for antenna_handle in antenna_handles:
             if ref_antenna != antenna_handle.antenna_name: # members: leader's rows; global-only range clocks: phase rows only
                 if phase_only is False and not clock_follows(antenna_handle):
-                    clock_samples = antenna_handle.clock_samples.copy()
-                    if antenna_handle.ppp_clock_active:
-                        antenna_handle.interp_ppp_clock(antenna_handle.clock_times)
-                        clock_samples -= antenna_handle.ppp_clock_samples
-                    if store_handle.global_linear_clock is True or store_handle.global_quadratic_clock is True:
-                        clock_state_global = clock_states[antenna_handle.range_clock_idxs][:idx_start]
-                        clock_global = sample_global_poly_at_interval(clock_state_global, antenna_handle.clock_times,\
-                                antenna_handle.times_gps[0], antenna_handle.times_gps[-1])
-                        clock_stochastic = clock_samples-clock_global
+                    if False in joint_rows:
+                        rows_ant = joint_rows[False][id(antenna_handle)]
                     else:
-                        clock_stochastic = clock_samples
-                    residuals = np.concatenate((residuals, clock_process_rows(store_handle, antenna_handle, ref_handle,
-                                                                              clock_stochastic, False)))
+                        rows_ant = clock_process_rows(store_handle, antenna_handle, ref_handle,
+                                                      range_clock_stochastic(antenna_handle), False)
+                    residuals = np.concatenate((residuals, rows_ant))
                 if phase_delay is True and clock_leader(antenna_handle) is None:
-                    phase_clock_samples = antenna_handle.phase_clock_samples.copy()
-
-                    if antenna_handle.ppp_clock_active:
-                        antenna_handle.interp_ppp_clock(antenna_handle.phase_clock_times)
-                        phase_clock_samples -= antenna_handle.ppp_clock_samples
-
-                    if antenna_handle.grdel_clock_active is True:
-                        # A priori clock variation frozen from the group delay solution.
-                        # NB the PSD that LS-VCE fits after this change is the spectrum of
-                        # (true clock - group delay estimate of it), dominated by group
-                        # delay estimation error rather than maser physics.  Do not report
-                        # it as a clock PSD; the check that still matters is
-                        # sqrt(Phi*dt) << lambda.
-                        antenna_handle.interp_grdel_clock(antenna_handle.phase_clock_times)
-                        phase_clock_samples -= antenna_handle.grdel_clock_samples
-
-                    if store_handle.global_linear_clock is True or store_handle.global_quadratic_clock is True:
-                        phase_clock_state_global = phase_clock_states[antenna_handle.phase_clock_idxs][:idx_start]
-                        phase_clock_global = sample_global_poly_at_interval(phase_clock_state_global, antenna_handle.phase_clock_times,\
-                                antenna_handle.times_gps[0], antenna_handle.times_gps[-1])
-                        phase_clock_stochastic = phase_clock_samples-phase_clock_global
+                    if True in joint_rows:
+                        rows_ant = joint_rows[True][id(antenna_handle)]
                     else:
-                        phase_clock_stochastic = phase_clock_samples
-                    residuals = np.concatenate((residuals, clock_process_rows(store_handle, antenna_handle, ref_handle,
-                                                                              phase_clock_stochastic, True)))
+                        rows_ant = clock_process_rows(store_handle, antenna_handle, ref_handle,
+                                                      phase_clock_stochastic(antenna_handle), True)
+                    residuals = np.concatenate((residuals, rows_ant))
                 #if np.any(np.abs(residuals)>1e6): breakpoint()
 
     if store_handle.stochastic_trop is True:
@@ -19992,20 +20212,42 @@ def calc_jac(state, ref_antenna, baselines, store_handle, antenna_handles, \
             if ref_antenna == antenna_handle.antenna_name:
                 ref_handle = antenna_handle
 
+        def range_clock_cols(antenna_handle):
+            return np.arange(clock_idxs.start, clock_idxs.stop)[antenna_handle.range_clock_idxs][idx_start:]
+
+        def phase_clock_cols_of(antenna_handle):
+            return np.arange(phase_clock_idxs.start, phase_clock_idxs.stop)[antenna_handle.phase_clock_idxs][idx_start:]
+
+        # --correlated_ref_clock: each antenna's rows of the joint whitening act on the clock samples of all of them
+        joint_jac = {}
+        for phase_clock, used in ((False, phase_only is False), (True, phase_delay is True)):
+            if used and correlated_clock_active(store_handle, antenna_handles, ref_handle, phase_clock):
+                joint_op = joint_clock_operator(store_handle, antenna_handles, ref_handle, phase_clock)
+                cols_fcn = phase_clock_cols_of if phase_clock else range_clock_cols
+                cols_all = np.concatenate([cols_fcn(handle) for handle in joint_op['antennas']])
+                joint_jac[phase_clock] = {id(handle): (joint_op['S'][r0:r1], cols_all) for handle, (r0, r1)
+                                          in zip(joint_op['antennas'], joint_op['row_ranges'])}
+
         for idx, antenna_handle in enumerate(antenna_handles):
             if ref_antenna != antenna_handle.antenna_name:
                 # pseudo-observation rows act on the stochastic clock samples only (global polynomial excluded);
                 # a linked member's stochastic clock is its leader's; a global-only range clock has none
                 if phase_only is False and not clock_follows(antenna_handle):
-                    clock_cols = np.arange(clock_idxs.start, clock_idxs.stop)[antenna_handle.range_clock_idxs][idx_start:]
-                    S_clock = clock_process_operator(store_handle, antenna_handle, ref_handle, False)['S']
+                    if False in joint_jac:
+                        S_clock, clock_cols = joint_jac[False][id(antenna_handle)]
+                    else:
+                        clock_cols = range_clock_cols(antenna_handle)
+                        S_clock = clock_process_operator(store_handle, antenna_handle, ref_handle, False)['S']
                     jac_ant_clock = np.zeros((S_clock.shape[0], analytical_jac.shape[1]))
                     jac_ant_clock[:, clock_cols] = S_clock
                     analytical_jac = np.vstack([analytical_jac, jac_ant_clock])
 
                 if phase_delay is True and clock_leader(antenna_handle) is None:
-                    phase_clock_cols = np.arange(phase_clock_idxs.start, phase_clock_idxs.stop)[antenna_handle.phase_clock_idxs][idx_start:]
-                    S_phase_clock = clock_process_operator(store_handle, antenna_handle, ref_handle, True)['S']
+                    if True in joint_jac:
+                        S_phase_clock, phase_clock_cols = joint_jac[True][id(antenna_handle)]
+                    else:
+                        phase_clock_cols = phase_clock_cols_of(antenna_handle)
+                        S_phase_clock = clock_process_operator(store_handle, antenna_handle, ref_handle, True)['S']
                     jac_ant_phase_clock = np.zeros((S_phase_clock.shape[0], analytical_jac.shape[1]))
                     jac_ant_phase_clock[:, phase_clock_cols] = S_phase_clock
                     analytical_jac = np.vstack([analytical_jac, jac_ant_phase_clock])
