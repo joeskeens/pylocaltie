@@ -8675,21 +8675,25 @@ class GNSSTKStores(object):
         # compute gravitational delay
         tg_1 = 2*MU_EARTH/const.c**3*np.log((x0_mag+x1_mag+x01_mag)/(x0_mag+x1_mag-x01_mag)) 
         
-        # find modeled pseudorange
-        v0_mag = np.linalg.norm(v0)
+        # find modeled delay
+        # NB: each constant-velocity light-time solution must use the velocity of the linearized trajectory it
+        # solves for, i.e. the velocity at the linearization anchor (Jaron & Nothnagel 2019, Eqs. 5 and 8):
+        # v0(t - delta_1) for the satellite and v2(t + tau) for station 2. Using v0(t), v2(t) as printed in their
+        # Eqs. 14 and 19 displaces the solution by ~a*delta**2 (up to 1.3e-13 s on global baselines).
+        v0_mag = np.linalg.norm(v0_dt1)
         g0 = 1/np.sqrt(1-v0_mag**2/const.c**2)
-        v2_mag = np.linalg.norm(v2)
+        v2_mag = np.linalg.norm(v2_dtau)
         g2 = 1/np.sqrt(1-v2_mag**2/const.c**2)
-        
-        dt_0 = np.dot(x_01,v0)/const.c**2 - g0/const.c*np.sqrt(x01_mag**2 + np.dot(x_01,v0)**2/const.c**2) - tg_1
-        
+
+        dt_0 = np.dot(x_01,v0_dt1)/const.c**2 - g0/const.c*np.sqrt(x01_mag**2 + np.dot(x_01,v0_dt1)**2/const.c**2) - tg_1
+
         # compute station 2 pointing vector
-        x_02 = v0_dt1*delta_1 + x0_dt1 + v2_dtau*tau - x2_dtau + (v0-v2)*dt_0
+        x_02 = v0_dt1*delta_1 + x0_dt1 + v2_dtau*tau - x2_dtau + (v0_dt1-v2_dtau)*dt_0
         x2_mag =  np.linalg.norm(x2)
         x02_mag =  np.linalg.norm(x_02)
         if derivs is False:
-            tg_2 = 2*MU_EARTH/const.c**3*np.log((x0_mag+x2_mag+x02_mag)/(x0_mag+x2_mag-x02_mag)) 
-            dt_2 = -np.dot(x_02,v2)/const.c**2 + g2/const.c*np.sqrt(x02_mag**2 + np.dot(x_02,v2)**2/const.c**2) + tg_2
+            tg_2 = 2*MU_EARTH/const.c**3*np.log((x0_mag+x2_mag+x02_mag)/(x0_mag+x2_mag-x02_mag))
+            dt_2 = -np.dot(x_02,v2_dtau)/const.c**2 + g2/const.c*np.sqrt(x02_mag**2 + np.dot(x_02,v2_dtau)**2/const.c**2) + tg_2
             delay = dt_2 + dt_0
 
             # get location of satellite at true transmit time
@@ -8711,39 +8715,54 @@ class GNSSTKStores(object):
                 sat_xvt_corr.v[idx] = v0_final[idx]
             return delay*const.c, sat_xvt_corr
         else: 
-            # get partial derivatives
-            # NB: neglecting partial for gravitational delay
+            # get partial derivatives: exact derivatives of the model above, neglecting the gradient of the
+            # gravitational delay (< 2e-9 of the total partial). Jacobians are d(vector)_i/d(x)_j, so contractions
+            # with a vector use the transpose. Remaining approximation: two-body acceleration for the satellite.
+            c_l = const.c
+            w_earth = 7.2921150e-5
+            w_vec = np.array([0, 0, w_earth])
+            W_mat = np.array([[0, -w_earth, 0], [w_earth, 0, 0], [0, 0, 0]])  # w x (.)
+            S01 = np.sqrt(x01_mag**2 + np.dot(x_01,v0_dt1)**2/c_l**2)
+            S02 = np.sqrt(x02_mag**2 + np.dot(x_02,v2_dtau)**2/c_l**2)
+            xv01 = np.dot(x_01,v0_dt1)
+            xv02 = np.dot(x_02,v2_dtau)
+            a2_dtau = np.cross(w_vec, v2_dtau)
+
+            def d_dt2(dx02, dv2):
+                """ derivative of dt_2 given the Jacobians of x_02 and of v2(t + tau) """
+                return -(dx02.T@v2_dtau + dv2.T@x_02)/c_l**2 + \
+                        g2*(dx02.T@x_02 + xv02/c_l**2*(dx02.T@v2_dtau + dv2.T@x_02))/(c_l*S02)
+
             if ant_deriv == 1:
-                d_delta1_dx1 = (x1-x0)/(const.c*np.linalg.norm(x1-x0))
-                d_tau_dx1 = -d_delta1_dx1
-                d_dt0_dx1 = np.zeros(3)
-                d_dt2_dx1 = np.zeros(3)
-                eye_mat = np.eye(3)
-                for idx in range(3):
-                    dx01_dx1_idx = v0_dt1*d_delta1_dx1[idx] - eye_mat[idx,:]
-                    d_dt0_dx1[idx] = np.dot(dx01_dx1_idx,v0)/const.c**2 - \
-                            g0*(np.dot(dx01_dx1_idx,x_01) + np.dot(x_01,v0)/const.c**2*np.dot(dx01_dx1_idx,v0))\
-                            /(const.c*np.sqrt(x01_mag**2 + np.dot(x_01,v0)**2/const.c**2))
-                for idx in range(3):
-                    dx02_dx1_idx = v0_dt1*d_delta1_dx1[idx] + v2_dtau*d_tau_dx1[idx] + (v0-v2)*d_dt0_dx1[idx]
-                    d_dt2_dx1[idx] = -np.dot(dx02_dx1_idx,v2)/const.c**2 + \
-                            g2*(np.dot(dx02_dx1_idx,x_02) + np.dot(x_02,v2)/const.c**2*np.dot(dx02_dx1_idx,v2))\
-                            /(const.c*np.sqrt(x02_mag**2 + np.dot(x_02,v2)**2/const.c**2))
+                d_delta1_dx1 = (x1-x0)/(c_l*np.linalg.norm(x1-x0))
+                a0_dt1 = -MU_EARTH*x0_dt1/np.linalg.norm(x0_dt1)**3
+                # x_01 = v0(t-delta_1)*delta_1 + x0(t-delta_1) - x1: the delta_1 dependence of the first two terms
+                # cancels except for the acceleration term, so d x_01/d x1 = -I - a0 (x1-x0)^T/c^2
+                dx01_dx1 = -np.eye(3) - np.outer(a0_dt1, x1-x0)/c_l**2
+                dv0_dx1 = -np.outer(a0_dt1, d_delta1_dx1) # v0(t-delta_1) depends on x1 through delta_1
+                d_dt0_dx1 = (dx01_dx1.T@v0_dt1 + dv0_dx1.T@x_01)/c_l**2 - \
+                        g0*(dx01_dx1.T@x_01 + xv01/c_l**2*(dx01_dx1.T@v0_dt1 + dv0_dx1.T@x_01))/(c_l*S01)
+                # x_02 depends on x1 through delta_1 (cancels as for x_01), tau = delta_2 - delta_1, and dt_0;
+                # the v2_dtau*tau - x2_dtau pair cancels except for the antenna 2 acceleration term
+                dv2_dx1 = -np.outer(a2_dtau, d_delta1_dx1) # v2(t+tau) depends on x1 through tau
+                dx02_dx1 = -np.outer(a0_dt1, x1-x0)/c_l**2 - tau*np.outer(a2_dtau, d_delta1_dx1) + \
+                        dt_0*(dv0_dx1 - dv2_dx1) + np.outer(v0_dt1-v2_dtau, d_dt0_dx1)
+                d_dt2_dx1 = d_dt2(dx02_dx1, dv2_dx1)
                 dtau_dx1 = d_dt0_dx1 + d_dt2_dx1
-                return dtau_dx1*const.c
+                return dtau_dx1*c_l
 
             elif ant_deriv == 2:
-                d_delta2_dx2 = (x2-x0)/(const.c*np.linalg.norm(x2-x0))
-                d_tau_dx2 = d_delta2_dx2
-                d_dt2_dx2 = np.zeros(3)
-                eye_mat = np.eye(3)
-                for idx in range(3):
-                    dx02_dx2_idx = v2_dtau*d_tau_dx2[idx] - eye_mat[idx,:]
-                    d_dt2_dx2[idx] = -np.dot(dx02_dx2_idx,v2)/const.c**2 + \
-                            g2*(np.dot(dx02_dx2_idx,x_02) + np.dot(x_02,v2)/const.c**2*np.dot(dx02_dx2_idx,v2))\
-                            /(const.c*np.sqrt(x02_mag**2 + np.dot(x_02,v2)**2/const.c**2))
+                d_delta2_dx2 = (x2-x0)/(c_l*np.linalg.norm(x2-x0))
+                c_t, s_t = np.cos(w_earth*tau), np.sin(w_earth*tau)
+                R_tau = np.array([[c_t, -s_t, 0], [s_t, c_t, 0], [0, 0, 1]]) # x2_dtau = R_tau@x2
+                # v2(t+tau) = w x (R_tau@x2) depends on x2 directly and through tau
+                dv2_dx2 = W_mat@R_tau + np.outer(a2_dtau, d_delta2_dx2)
+                # x_02 depends on x2 through x2_dtau, v2_dtau, and tau; the tau dependence of
+                # v2_dtau*tau - x2_dtau cancels except for the acceleration term
+                dx02_dx2 = -R_tau + tau*W_mat@R_tau + tau*np.outer(a2_dtau, d_delta2_dx2) - dt_0*dv2_dx2
+                d_dt2_dx2 = d_dt2(dx02_dx2, dv2_dx2) # includes the explicit dependence of dt_2 on v2(t+tau)
                 dtau_dx2 = d_dt2_dx2
-                return dtau_dx2*const.c
+                return dtau_dx2*c_l
             else:
                 raise ValueError('Argument ant_deriv must be 1 or 2')
 
@@ -8938,12 +8957,14 @@ class GNSSTKStores(object):
         tg_1 = 2*MU_EARTH/const.c**3*np.log((x0_mag+x1_mag+x01_mag)/(x0_mag+x1_mag-x01_mag)) 
     
         # find modeled pseudorange
-        v0_mag = np.linalg.norm(v0)
+        # NB: the constant-velocity light-time solution must use the same velocity that extrapolated x_01,
+        # i.e. v0(t - delta_1); using v0(t) displaces the emission point by ~a0*delta_1**2 (~3 mm)
+        v0_mag = np.linalg.norm(v0_dt1)
         g0 = 1/np.sqrt(1-v0_mag**2/const.c**2)
 
         if derivs is False:
             # get delay model
-            dt_1 = -np.dot(x_01,v0)/const.c**2 + g0/const.c*np.sqrt(x01_mag**2 + np.dot(x_01,v0)**2/const.c**2) + tg_1
+            dt_1 = -np.dot(x_01,v0_dt1)/const.c**2 + g0/const.c*np.sqrt(x01_mag**2 + np.dot(x_01,v0_dt1)**2/const.c**2) + tg_1
             pr_model = dt_1*const.c
 
             # get location of satellite at true transmit time
@@ -8966,17 +8987,21 @@ class GNSSTKStores(object):
             
             return pr_model, sat_xvt_corr
         else: 
-            # get partial derivatives
-            # NB: neglecting partial for gravitational delay
-            d_delta1_dx1 = (x1-x0)/(const.c*np.linalg.norm(x1-x0))
-            d_dt_dx1 = np.zeros(3)
-            eye_mat = np.eye(3)
-            for idx in range(3):
-                dx01_dx1_idx = v0_dt1*d_delta1_dx1[idx] - eye_mat[idx,:]
-                d_dt_dx1[idx] = -np.dot(dx01_dx1_idx,v0)/const.c**2 + \
-                        g0*(np.dot(dx01_dx1_idx,x_01) + np.dot(x_01,v0)/const.c**2*np.dot(dx01_dx1_idx,v0))\
-                        /(const.c*np.sqrt(x01_mag**2 + np.dot(x_01,v0)**2/const.c**2))
-            pr_deriv = d_dt_dx1*const.c
+            # get partial derivatives: exact derivative of the model above, neglecting the gradient of the
+            # gravitational delay (< 2e-9 of the total partial). Jacobians are d(vector)_i/d(x)_j, so contractions
+            # with a vector use the transpose. Remaining approximation: two-body acceleration for the satellite.
+            c_l = const.c
+            S01 = np.sqrt(x01_mag**2 + np.dot(x_01,v0_dt1)**2/c_l**2)
+            xv01 = np.dot(x_01,v0_dt1)
+            d_delta1_dx1 = (x1-x0)/(c_l*np.linalg.norm(x1-x0))
+            a0_dt1 = -MU_EARTH*x0_dt1/np.linalg.norm(x0_dt1)**3
+            # x_01 = v0(t-delta_1)*delta_1 + x0(t-delta_1) - x1: the delta_1 dependence of the first two terms
+            # cancels except for the acceleration term, so d x_01/d x1 = -I - a0 (x1-x0)^T/c^2
+            dx01_dx1 = -np.eye(3) - np.outer(a0_dt1, x1-x0)/c_l**2
+            dv0_dx1 = -np.outer(a0_dt1, d_delta1_dx1) # v0(t-delta_1) depends on x1 through delta_1
+            d_dt_dx1 = -(dx01_dx1.T@v0_dt1 + dv0_dx1.T@x_01)/c_l**2 + \
+                    g0*(dx01_dx1.T@x_01 + xv01/c_l**2*(dx01_dx1.T@v0_dt1 + dv0_dx1.T@x_01))/(c_l*S01)
+            pr_deriv = d_dt_dx1*c_l
 
             return pr_deriv
 
@@ -11222,7 +11247,10 @@ def pw_reflection_bwg(antenna_name, t_a, t_t, s_vec, r_a, r_t, u_vec):
 
 
 def ECEF2ECI(dt, pos, vel, no_velcorr=False):
-    """ Convert an ECEF position and velocity to ECI with a rotation matrix 
+    """ Convert an ECEF position and velocity at epoch t+dt to the ECI frame of convenience that coincides
+        with ECEF at epoch t (rotation about z only).
+        The inertial velocity is d/dt (ROT@pos) = ROT@(vel + w x pos) = ROT@vel + w x pos_ECI,
+        consistent with get_gcrf_posvel.
     """
     w_earth = 7.2921150e-5
     w_vec = np.array([0,0,w_earth])
@@ -11235,7 +11263,7 @@ def ECEF2ECI(dt, pos, vel, no_velcorr=False):
     if no_velcorr is True:
         vel_ECI = ROT@vel
     else:
-        vel_ECI = ROT@vel - np.cross(w_vec, pos_ECI)
+        vel_ECI = ROT@vel + np.cross(w_vec, pos_ECI)
 
     return pos_ECI, vel_ECI
 
