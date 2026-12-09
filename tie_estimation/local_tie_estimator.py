@@ -301,16 +301,16 @@ def add_args_to_parser(parser_in):
                          help="Length of interval for piecewise-linear troposepher wet zenith delay model (min), 0=disabled.",
                          )
     parser.add_argument("--antenna_covariance",
-                         action="store_true",
-                         default=False,
+                         action="store_false",
+                         default=True,
                          help="Antenna-based observation covariance: each antenna's noise floor (range and phase) is independent "
                               "between antennas, so baselines sharing an antenna correlate; the variance-component estimation fits "
                               "per-antenna floors instead of per-baseline q. The SNR term (GNSS: C/N0 variances per antenna, VLBI: fringe "
                               "formal errors per baseline) is kept at its a priori scale unless --antenna_cov_snr_scale",
                          )
     parser.add_argument("--antenna_cov_snr_scale",
-                         action="store_true",
-                         default=False,
+                         action="store_false",
+                         default=True,
                          help="With --antenna_covariance, also estimate the scale of the SNR term (GNSS: per antenna; VLBI: one "
                               "fringe formal error scale per observable)",
                          )

@@ -167,6 +167,7 @@ CODE_NOISE_COEFF = {  # m^2-Hz
     'E6': 40.0,
 }
 PHASE_NOISE_BW = 10.0       # Hz (reproduces the SIGMA-epsilon L1 value, ~2.2e-3 m^2-Hz)
+CN0_REPORT_DBHZ = 50.0             # C/N0 at which the C_rho / C_phi variance contribution is reported
 SNR_FILL_DBHZ = 45.0               # used only where no C/N0 is available at all
 DITHER_MAX_N = 4                   # integer cycles added/subtracted when dithering phase
 # geometry-free cycle slip detector (slip_detect_GF): epoch-to-epoch tolerance and its growth with the gap
@@ -3669,6 +3670,7 @@ def vlbi_transform_data(store_handle, antenna_handles, igs_data=False, dt_vlbi=N
 
         antenna_handle.pr_errors = antenna_handle.pr_errors[idxs_old]
         antenna_handle.cp_errors = antenna_handle.cp_errors[idxs_old]
+        antenna_handle.cn0_series = {noise_type: series[idxs_old] for noise_type, series in getattr(antenna_handle, 'cn0_series', {}).items()}
         store_handle.compute_azel(obs_full.time.values, antenna_handle)
         antenna_handle.antenna_data = obs_full
         antenna_handle.times_gps = obs_full.time.values
@@ -5425,8 +5427,13 @@ class AntennaInfo(object):
             pr_var = iono_free_variance(thermal_variance(CODE_NOISE_COEFF[freq_select], snr.values),
                                         thermal_variance(code_coeff_dual, snr_dual.values),
                                         self.f1, f2)
+            coeffs = {freq_select: CODE_NOISE_COEFF[freq_select], **{band: CODE_NOISE_COEFF[band] for band in np.unique(band_dual.values)}}
         else:
             pr_var = thermal_variance(CODE_NOISE_COEFF[freq_select], snr.values)
+            coeffs = {freq_select: CODE_NOISE_COEFF[freq_select]}
+        self.__dict__.setdefault('cn0_coeff', {})['range'] = coeffs # a priori C_rho [m^2-Hz] by band (cn0_coeff_text)
+        if self.is_VLBI:
+            pr_var = np.zeros_like(pr_var) # no C/N0 term for VLBI antennas
 
         times = pr.time.values
         self.antenna_data = self.antenna_data.sel(time=times) # avoid nan epoch
@@ -5441,6 +5448,7 @@ class AntennaInfo(object):
         # formal errors, aligned with antenna_data.time
         self.SNR_array = self.antenna_data.snr_pr.values
         self.pr_errors = self.antenna_data.pr_sigma.values
+        self.__dict__.setdefault('cn0_series', {})['range'] = self.antenna_data.snr_pr.values # aligned with pr_errors (cn0_fit_bins)
 
     def set_sinex_names(self, sta_code, domes_name):
         """ Set SINEX information for write_SINEX()
@@ -5481,11 +5489,16 @@ class AntennaInfo(object):
                 cp_dual_cycles = cp_dual_cycles + rng.integers(-DITHER_MAX_N, DITHER_MAX_N, size=len(cp_dual_cycles))
 
         var_1 = thermal_variance(phase_noise_coeff(self.f1), np.asarray(snr.values, dtype=float))
+        coeffs = {freq_select: phase_noise_coeff(self.f1)}
         if iono_free is True:
             var_2 = thermal_variance(phase_noise_coeff(f2), np.asarray(snr_dual.values, dtype=float))
             cp_var = iono_free_variance(var_1, var_2, self.f1, f2)
+            coeffs.update({band: phase_noise_coeff(BAND_FREQ[band]) for band in np.unique(band_dual.values)})
         else:
             cp_var = var_1
+        self.__dict__.setdefault('cn0_coeff', {})['phase'] = coeffs # a priori C_phi [m^2-Hz] by band (cn0_coeff_text)
+        if self.is_VLBI:
+            cp_var = np.zeros_like(cp_var) # no C/N0 term for VLBI antennas
 
         times = cp.time.values
         self.antenna_data = self.antenna_data.sel(time=times) # avoid nan epoch
@@ -5502,7 +5515,9 @@ class AntennaInfo(object):
         if 'pr_sigma' in self.antenna_data:
             self.pr_errors = self.antenna_data.pr_sigma.values
             self.SNR_array = self.antenna_data.snr_pr.values
+            self.cn0_series['range'] = self.antenna_data.snr_pr.values
         self.cp_errors = self.antenna_data.cp_sigma.values
+        self.__dict__.setdefault('cn0_series', {})['phase'] = self.antenna_data.snr_cp.values # aligned with cp_errors (cn0_fit_bins)
         self.set_phase_clock()
 
     def set_phase_clock(self):
@@ -12588,6 +12603,10 @@ def get_obs_weights(store_handle, antenna1_handle, antenna2_handle, obs_type='ra
                     var_diag = 100*np.mean(antenna1_handle.pr_errors[ant1_idxs]**2+antenna2_handle.pr_errors[ant2_idxs]**2)*np.ones(len(ant1_idxs))
                 else:
                     var_diag = var_snr
+                if not np.any(var_diag): # both antennas VLBI (no C/N0 term): fall back to the baseline q a priori
+                    q_add = 1.0 if baseline_handle is None else \
+                            (baseline_handle.q_phase if obs_type == 'phase' and use_phase_weights else baseline_handle.q_range)
+                    var_diag = (100 if obs_type == 'phase' and not use_phase_weights else 1)*q_add**2*np.ones(len(ant1_idxs))
                 cov = np.diag(var_diag)
             elif obs_type == 'range' and baseline_handle.q_range != 0 and baseline_handle.q_range_satellite != 0:
                 # Construct cofactor matrices Q1 and Q2
@@ -13686,7 +13705,7 @@ def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False)
         cache.clear()
 
     t0 = min(times[0] for times in grids if len(times) > 0)
-    starts, ends, g_rws, row_ranges, col_ranges, own_blocks = [], [], [], [], [], []
+    starts, ends, g_rws, row_ranges, col_ranges, own_blocks, own_rw_blocks, own_irw_blocks = [], [], [], [], [], [], [], []
     row = col = 0
     for times, (own_rw, own_irw) in zip(grids, own):
         times_sec, dt, g_rw = _clock_intervals(store_handle, times)
@@ -13695,10 +13714,13 @@ def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False)
         starts.append(times_sec[:-1] + offset)
         ends.append(times_sec[1:] + offset)
         g_rws.append(g_rw)
-        block = np.diag(own_rw*g_rw/FACTOR_RW)
+        block_rw = np.diag(own_rw*g_rw/FACTOR_RW)
+        block_irw = np.zeros((k, k))
         if own_irw > 0 and k > 0:
-            block = block + own_irw/FACTOR_IRW*_irw_increment_covariance(times_sec[:-1], times_sec[1:], times_sec[:-1], times_sec[1:])
-        own_blocks.append(block)
+            block_irw = own_irw/FACTOR_IRW*_irw_increment_covariance(times_sec[:-1], times_sec[1:], times_sec[:-1], times_sec[1:])
+        own_rw_blocks.append(block_rw)
+        own_irw_blocks.append(block_irw)
+        own_blocks.append(block_rw + block_irw)
         row_ranges.append((row, row + k))
         col_ranges.append((col, col + len(times)))
         row += k
@@ -13716,10 +13738,12 @@ def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False)
         last = np.searchsorted(union, times[1:])
         for k in range(r1 - r0):
             aggregate[r0 + k, first[k]:last[k]] = 1.0
-    Q_ref = ref_rw/FACTOR_RW*((aggregate*g_union) @ aggregate.T)
+    Q_ref_rw = ref_rw/FACTOR_RW*((aggregate*g_union) @ aggregate.T)
+    Q_ref_irw = np.zeros_like(Q_ref_rw)
     if ref_irw > 0: # the IRW covariance of point samples is exact on any grids
         starts_all, ends_all = np.concatenate(starts), np.concatenate(ends)
-        Q_ref = Q_ref + ref_irw/FACTOR_IRW*_irw_increment_covariance(starts_all, ends_all, starts_all, ends_all)
+        Q_ref_irw = ref_irw/FACTOR_IRW*_irw_increment_covariance(starts_all, ends_all, starts_all, ends_all)
+    Q_ref = Q_ref_rw + Q_ref_irw
 
     Sigma = Q_ref.copy()
     diff_op = np.zeros((n_rows, n_cols))
@@ -13730,26 +13754,45 @@ def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False)
         diff_op[r0 + np.arange(k), c0 + np.arange(k) + 1] = 1.0
     chol = np.linalg.cholesky(Sigma)
     op = dict(antennas=antennas, S=solve_triangular(chol, diff_op, lower=True), row_ranges=row_ranges, col_ranges=col_ranges,
-              chol=chol, Q_own=list(zip(row_ranges, own_blocks)), Q_ref=Q_ref)
+              chol=chol, Q_own=list(zip(row_ranges, own_blocks)), Q_ref=Q_ref,
+              Q_own_rw=list(zip(row_ranges, own_rw_blocks)), Q_own_irw=list(zip(row_ranges, own_irw_blocks)),
+              Q_ref_rw=Q_ref_rw, Q_ref_irw=Q_ref_irw)
     cache[key] = op
     return op
 
 def joint_clock_whitened_cofactors(op):
-    """ Whitened cofactors L^-1 Q L^-T [-] of each antenna's own block and of the reference part of a joint clock
-        operator (they sum to the identity), for the LS-VCE of the antenna-based covariance """
-    if 'A_own' in op:
+    """ Whitened cofactors L^-1 Q L^-T [-] of a joint clock operator, for the LS-VCE of the antenna-based covariance:
+            A_own_rw, A_own_irw   per antenna, its own RW and IRW parts (None where that PSD is zero)
+            A_ref_rw, A_ref_irw   the reference RW and IRW parts (None where zero)
+        All of them sum to the identity. """
+    if 'A_own_rw' in op:
         return op
     chol, n_rows = op['chol'], op['chol'].shape[0]
     def whiten(Q):
+        if not np.any(Q):
+            return None
         left = solve_triangular(chol, Q, lower=True)
         return solve_triangular(chol, left.T, lower=True).T
-    A_own = []
-    for (r0, r1), block in op['Q_own']:
+    def embedded(row_range, block):
         Q = np.zeros((n_rows, n_rows))
-        Q[r0:r1, r0:r1] = block
-        A_own.append(whiten(Q))
-    op.update(A_own=A_own, A_ref=whiten(op['Q_ref']))
+        Q[row_range[0]:row_range[1], row_range[0]:row_range[1]] = block
+        return Q
+    op.update(A_own_rw=[whiten(embedded(rr, block)) for rr, block in op['Q_own_rw']],
+              A_own_irw=[whiten(embedded(rr, block)) for rr, block in op['Q_own_irw']],
+              A_ref_rw=whiten(op['Q_ref_rw']), A_ref_irw=whiten(op['Q_ref_irw']))
     return op
+
+def clock_whitened_cofactors(op):
+    """ Whitened cofactors (A_rw, A_irw) [-] of the rows S u of a clock_process_operator block, for the LS-VCE of the
+        antenna-based covariance: A_rw = L^-1 diag(sig_rw^2) L^-T, A_irw = L^-1 q_irw C L^-T = I - A_rw (Sigma = L L').
+        A_irw is None without an IRW. """
+    k = op['k']
+    if op['chol'] is None:
+        return np.eye(k), None
+    left = solve_triangular(op['chol'], np.diag(op['sig_rw']**2), lower=True)
+    A_rw = solve_triangular(op['chol'], left.T, lower=True).T
+    A_rw = 0.5*(A_rw + A_rw.T)
+    return A_rw, np.eye(k) - A_rw
 
 def initialize_reference_clock_psd(store_handle, antenna_handles, ref_handle, phase=True):
     """ Start the reference (phase) clock PSDs of --correlated_ref_clock: half the smallest own PSD of the non-reference
@@ -15512,12 +15555,17 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
             # find the baseline handle with the reference antenna
             for jdx, baseline in enumerate(baselines):
                 if idx in baseline and ref_idx in baseline:
+                    baseline_handle = baseline_handles[jdx]
                     if phase_delay is True:
                         q_baseline = baseline_handle.q_phase*1e12/const.c
                     else:
                         q_baseline = baseline_handle.q_range*1e12/const.c
 
             if q_baseline is None: continue
+            # white noise of the single difference: q plus both antennas' C/N0 terms at CN0_REPORT_DBHZ [ps^2]
+            noise_type = 'phase' if phase_delay else 'range'
+            cn0_var = (cn0_term_variance(antenna_handle, noise_type) + cn0_term_variance(ref_handle, noise_type))*(1e12/const.c)**2 \
+                      if sol_type == 'GNSS' else 0.0
             prefix = 'phase_clock_psd' if phase_delay else 'clock_psd'
             phi_rw  = getattr(antenna_handle, prefix + '_rw')/3600
             phi_irw = getattr(antenna_handle, prefix + '_irw')/3600**3
@@ -15525,14 +15573,15 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
             #delta_t = np.mean(np.diff((antenna_handle.times_gps-antenna_handle.times_gps[0])/np.timedelta64(1,'s'))) # meas interval
             #times_sec = np.arange(exp_len_sec)+1
             times_sec = np.logspace(0,np.log10(exp_len_sec),300)
-            AVAR_q = 3*q_baseline**2/times_sec**2
+            AVAR_q = 3*(q_baseline**2 + cn0_var)/times_sec**2
             AVAR_rw = phi_rw/times_sec
             AVAR_irw = phi_irw*times_sec/3
             ADEV = np.sqrt(AVAR_q + AVAR_rw + AVAR_irw)
 
             fig, ax = plt.subplots(figsize=(10, 6))
             ax.plot(times_sec, ADEV, color='g')
-            ax.plot(times_sec, np.sqrt(AVAR_q), linestyle='--', label='white noise')
+            ax.plot(times_sec, np.sqrt(AVAR_q), linestyle='--',
+                    label='white noise' + (f' (incl. C/N0 term at {CN0_REPORT_DBHZ:g} dB-Hz)' if cn0_var > 0 else ''))
             ax.plot(times_sec, np.sqrt(AVAR_rw), linestyle='--', label='random walk')
             ax.plot(times_sec, np.sqrt(AVAR_irw), linestyle='--', label='integrated random walk')
             ax.set_xlabel('averaging time (sec)')
@@ -17791,7 +17840,7 @@ def iterative_weight_adjust_ls_vce(
 ):
     if antenna_covariance_active(store_handle):
         return iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls_args, res_fcn, jac, sol_type, observable, no_PSD)
-    max_iter, tol_var = 10, 1e-4
+    max_iter, tol_var = 20, 1e-4
     FIT_RW = True   # estimate the clock random-walk PSD (else held at its current value, its variance known)
     FIT_IRW = True  # estimate the clock integrated-random-walk PSD (else held, likewise)
 
@@ -18741,6 +18790,7 @@ def find_baselines_indices_for_triplet(baselines, triplet):
 #   100 x the range model.
 # ---------------------------------------------------------------------------------------------------------------------
 ANTENNA_NOISE_TYPES = ('range', 'phase')
+ANTENNA_FLOOR_MAX_DROP = 10.0 # largest factor a floor may decrease by in one LS-VCE iteration (see below)
 ANTENNA_COV_COLLINEAR = 0.98 # |corr(scale, floor)| above which an antenna's C/N0 scale is held (C/N0 nearly constant)
 # a priori floors: half the baseline guesses q_range = 0.5 m, q_phase = 5 mm per antenna, so the starting single
 # difference variances match the per-baseline model's
@@ -18964,13 +19014,41 @@ def antenna_cov_marginal(store_handle, antenna_handles, baselines, baseline_hand
     residuals[:n_data] = unweighted/sigma
     return residuals
 
+def cn0_term_variance(antenna_handle, noise_type, cn0_dbhz=CN0_REPORT_DBHZ):
+    """ Variance [m^2] of a GNSS antenna's C/N0 term at cn0_dbhz with the current (estimated) scale: one band, or the
+        ionosphere-free combination with both bands at cn0_dbhz (averaged over second bands chosen by system); zero
+        for VLBI antennas """
+    coeffs = getattr(antenna_handle, 'cn0_coeff', {}).get(noise_type)
+    if antenna_handle.is_VLBI or not coeffs:
+        return 0.0
+    scale, _ = antenna_noise_params(antenna_handle, noise_type)
+    bands = list(coeffs)
+    var_1 = thermal_variance(scale*coeffs[bands[0]], cn0_dbhz)
+    if len(bands) == 1:
+        return var_1
+    return float(np.mean([iono_free_variance(var_1, thermal_variance(scale*coeffs[band], cn0_dbhz), BAND_FREQ[bands[0]], BAND_FREQ[band])
+                          for band in bands[1:]]))
+
+def cn0_coeff_text(antenna_handle, noise_type, scale):
+    """ The estimated C/N0 coefficient of a GNSS antenna, C_rho (range) or C_phi (phase) = scale x the a priori
+        coefficient [ps^2-Hz], with its variance at CN0_REPORT_DBHZ [ps^2], by band (one band, or both bands of an
+        ionosphere-free combination) """
+    name = 'C_rho' if noise_type == 'range' else 'C_phi'
+    coeffs = getattr(antenna_handle, 'cn0_coeff', {}).get(noise_type)
+    if not coeffs:
+        return f'C/N0 scale {scale:.4g}'
+    m2_to_ps2 = (1e12/const.c)**2
+    return ', '.join(f'{name}{"" if len(coeffs) == 1 else " " + band} {scale*coeff*m2_to_ps2:.4g} ps^2-Hz '
+                     f'({thermal_variance(scale*coeff*m2_to_ps2, CN0_REPORT_DBHZ):.4g} ps^2 at {CN0_REPORT_DBHZ:g} dB-Hz)'
+                     for band, coeff in coeffs.items())
+
 def print_antenna_noise(store_handle, antenna_handles, noise_types):
-    """ Per-antenna floors (and SNR scales) of the antenna-based covariance """
+    """ Per-antenna floors (and, for GNSS antennas, the estimated C_rho / C_phi) of the antenna-based covariance """
     for antenna_handle in antenna_handles:
         text = []
         for noise_type in noise_types:
             scale, floor = antenna_noise_params(antenna_handle, noise_type)
-            scale_text = f'C/N0 scale {scale:.4g}, ' if store_handle.sol_type == 'GNSS' else ''
+            scale_text = cn0_coeff_text(antenna_handle, noise_type, scale) + ', ' if store_handle.sol_type == 'GNSS' and not antenna_handle.is_VLBI else ''
             text.append(f'{noise_type}: {scale_text}floor {np.sqrt(floor):.5f} m ({np.sqrt(floor)/const.c*1e12:.2f} ps)')
         print(f'  {antenna_handle.antenna_name:10s} ' + '; '.join(text))
     if store_handle.sol_type == 'VLBI':
@@ -18993,7 +19071,7 @@ def print_baseline_q(store_handle, baseline_handle, antenna1_handle, antenna2_ha
     print(f'q_{noise_type} (m): {q_value:.5f} (antenna floors)')
     print(f'q_{noise_type} (ps): {q_value/const.c*1e12:.5f} (antenna floors)')
     for antenna_handle, floor, scale in zip((antenna1_handle, antenna2_handle), floors, scales):
-        scale_text = f', C/N0 scale {scale:.4g}' if store_handle.sol_type == 'GNSS' else ''
+        scale_text = ', ' + cn0_coeff_text(antenna_handle, noise_type, scale) if store_handle.sol_type == 'GNSS' and not antenna_handle.is_VLBI else ''
         print(f'  {antenna_handle.antenna_name}: floor {np.sqrt(floor):.5f} m ({np.sqrt(floor)/const.c*1e12:.2f} ps){scale_text}')
     if store_handle.sol_type == 'VLBI':
         print(f'  fringe formal error scale ({noise_type}): {fringe_noise_scale(store_handle, noise_type):.4g}')
@@ -19045,15 +19123,16 @@ def whitened_component(layout, chols, m, end_fcn, row_fcn=None):
 
 def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls_args, res_fcn, jac, sol_type, observable='range', no_PSD=False):
     """ LS-VCE of the antenna-based covariance: per antenna and observable a floor variance; with
-        --antenna_cov_snr_scale the SNR scales (GNSS: C/N0 scale per antenna; VLBI: one fringe formal error scale);
-        unless no_PSD, a scale factor on each stochastic clock/troposphere pseudo-observation block, which multiplies
-        that block's PSDs. Full-matrix LS-VCE (Teunissen & Amiri-Simkooei 2008) in the whitened system:
+        --antenna_cov_snr_scale the SNR scales (GNSS: C/N0 scale per GNSS antenna; VLBI: one fringe formal error scale);
+        on a single baseline the two floors are tied (only their sum is estimable);
+        unless no_PSD, a factor on each stochastic clock process PSD (RW and IRW separately) and on each troposphere
+        PSD. Full-matrix LS-VCE (Teunissen & Amiri-Simkooei 2008) in the whitened system:
             N_kl = 1/2 tr(R A_k R A_l),  l_k = 1/2 e' A_k e,  R = I - U U' (U: orthonormal basis of the Jacobian),
         A_k the whitened cofactor matrices; components held fixed (rows of known weight, SNR scales not estimated)
         move to the right-hand side. A GNSS antenna's C/N0 scale is held when it is collinear with its floor (C/N0
         nearly constant).
     """
-    max_iter, tol_var = 10, 1e-2
+    max_iter, tol_var = 20, 1e-2
     ref_antenna, baselines, antenna_handles, baseline_handles = ls_args[0], ls_args[1], ls_args[3], ls_args[9]
     phase_delay = ls_args[10] if len(ls_args) > 10 else False
     phase_only = ls_args[11] if len(ls_args) > 11 else False
@@ -19092,23 +19171,40 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
             if kind_noise_type(kind) != noise_type:
                 return np.zeros(len(weights))
             return 100*weights if kind == 2 else weights
+        # two antennas (single baseline): only f_1 + f_2 is estimable -- one floor component shared by both (equal split),
+        # equivalent to the per-baseline q^2
+        layout_ants = np.unique(layout['ants'])
+        tie_floors = len(layout_ants) == 2
+        floor_label = {} # (antenna name, noise type) -> label of its floor component
+        if tie_floors:
+            pair = tuple(antenna_handles[idx] for idx in layout_ants)
+            for noise_type in noise_types:
+                label = f'{pair[0].antenna_name}+{pair[1].antenna_name} {noise_type} floor'
+                floor_label.update({(handle.antenna_name, noise_type): label for handle in pair})
+                add_component(label, 'floor', (pair, noise_type, None),
+                              whitened_component(layout, chols, m, lambda idx, kind, epoch_idxs, noise_type=noise_type:
+                                                 type_weight(kind, noise_type, np.full(len(epoch_idxs), float(idx in layout_ants)))),
+                              np.mean([antenna_noise_params(handle, noise_type)[1] for handle in pair]), True)
         for antenna_idx, antenna_handle in enumerate(antenna_handles):
             if antenna_idx not in layout['ants']:
                 continue
             for noise_type in noise_types:
                 scale, floor = antenna_noise_params(antenna_handle, noise_type)
-                add_component(f'{antenna_handle.antenna_name} {noise_type} floor', 'floor', (antenna_handle, noise_type, None),
-                              whitened_component(layout, chols, m, lambda idx, kind, epoch_idxs, antenna_idx=antenna_idx, noise_type=noise_type:
-                                                 type_weight(kind, noise_type, np.full(len(epoch_idxs), float(idx == antenna_idx)))),
-                              floor, True)
-                if sol_type == 'GNSS':
+                if not tie_floors:
+                    label = f'{antenna_handle.antenna_name} {noise_type} floor'
+                    floor_label[(antenna_handle.antenna_name, noise_type)] = label
+                    add_component(label, 'floor', ((antenna_handle,), noise_type, None),
+                                  whitened_component(layout, chols, m, lambda idx, kind, epoch_idxs, antenna_idx=antenna_idx, noise_type=noise_type:
+                                                     type_weight(kind, noise_type, np.full(len(epoch_idxs), float(idx == antenna_idx)))),
+                                  floor, True)
+                if sol_type == 'GNSS' and not antenna_handle.is_VLBI: # VLBI antennas carry no C/N0 term
                     def cn0_weight(idx, kind, epoch_idxs, antenna_idx=antenna_idx, noise_type=noise_type):
                         if idx != antenna_idx:
                             return np.zeros(len(epoch_idxs))
                         errors = antenna_handles[idx].cp_errors if kind == 1 else antenna_handles[idx].pr_errors
                         return type_weight(kind, noise_type, np.asarray(errors)[epoch_idxs]**2)
                     held_key = (antenna_handle.antenna_name, noise_type)
-                    add_component(f'{antenna_handle.antenna_name} {noise_type} scale', 'scale', (antenna_handle, noise_type, held_key),
+                    add_component(f'{antenna_handle.antenna_name} {noise_type} C/N0 term', 'scale', (antenna_handle, noise_type, held_key),
                                   whitened_component(layout, chols, m, cn0_weight), scale,
                                   estimate_scale and held_key not in store_handle.antenna_scale_held)
         if sol_type == 'VLBI':
@@ -19143,6 +19239,10 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
             print('antenna covariance VCE: pseudo-observation rows do not match the residuals; process noise held')
             pseudo, row = [], n_data
         known = np.arange(row if not no_PSD else n_data, m)
+        def embed_block(A, block_rows):
+            n_block = len(block_rows)
+            return scipy_sparse.coo_matrix((A.ravel(), (np.repeat(block_rows, n_block), np.tile(block_rows, n_block))),
+                                           shape=(m, m)).tocsr()
         if not no_PSD:
             # --correlated_ref_clock: the clock rows of a type form one jointly whitened block; its components are each
             # antenna's own PSDs and the reference PSDs (whitened cofactors L^-1 Q L^-T, summing to the identity)
@@ -19157,24 +19257,43 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
                     if any((id(handle), phase_clock) not in slots for handle in joint_op['antennas']):
                         continue
                     rows_joint = np.concatenate([slots[(id(handle), phase_clock)] for handle in joint_op['antennas']])
-                    def embed(A, rows_joint=rows_joint):
-                        n_joint = len(rows_joint)
-                        return scipy_sparse.coo_matrix((A.ravel(), (np.repeat(rows_joint, n_joint), np.tile(rows_joint, n_joint))),
-                                                       shape=(m, m)).tocsr()
                     type_text = 'phase ' if phase_clock else ''
-                    for handle, A in zip(joint_op['antennas'], joint_op['A_own']):
-                        add_component(f'{handle.antenna_name} {type_text}clock PSD factor', 'clock', (handle, phase_clock), embed(A), 1.0, True)
-                    add_component(f'{ref_handle.antenna_name} reference {type_text}clock PSD factor', 'clock_ref', (ref_handle, phase_clock),
-                                  embed(joint_op['A_ref']), 1.0, True)
+                    for part in ('rw', 'irw'): # the RW and IRW PSDs are separate components
+                        for handle, A in zip(joint_op['antennas'], joint_op[f'A_own_{part}']):
+                            if A is not None:
+                                add_component(f'{handle.antenna_name} {type_text}clock {part.upper()}', 'clock',
+                                              (handle, phase_clock, part), embed_block(A, rows_joint), 1.0, True)
+                        if joint_op[f'A_ref_{part}'] is not None:
+                            add_component(f'{ref_handle.antenna_name} reference {type_text}clock {part.upper()}', 'clock_ref',
+                                          (ref_handle, phase_clock, part), embed_block(joint_op[f'A_ref_{part}'], rows_joint), 1.0, True)
                     joint_types.add(phase_clock)
             for label, comp, target, start, n_rows in pseudo:
                 if comp == 'clock' and target[1] in joint_types:
                     continue
                 if n_rows > 0:
                     rows = np.arange(start, start + n_rows)
-                    add_component(label + ' PSD factor', comp, target, scipy_sparse.csr_matrix((np.ones(n_rows), (rows, rows)), shape=(m, m)), 1.0, True)
+                    if comp == 'clock': # the RW and IRW PSDs are separate components
+                        op = clock_process_operator(store_handle, target[0], ref_handle, target[1])
+                        for part, A in zip(('rw', 'irw'), clock_whitened_cofactors(op)):
+                            if A is not None:
+                                add_component(f'{label} {part.upper()}', comp, target + (part,), embed_block(A, rows), 1.0, True)
+                    else:
+                        add_component(label, comp, target, scipy_sparse.csr_matrix((np.ones(n_rows), (rows, rows)), shape=(m, m)), 1.0, True)
         if len(known) > 0:
             add_component('known rows', 'known', None, scipy_sparse.csr_matrix((np.ones(len(known)), (known, known)), shape=(m, m)), 1.0, False)
+
+        def component_text(comp, target, value):
+            """ the physical quantity a component sets (not its internal factor), for the printouts """
+            if comp == 'floor':
+                return f'floor {np.sqrt(value):.5f} m ({np.sqrt(value)/const.c*1e12:.2f} ps)'
+            if comp == 'scale':
+                return cn0_coeff_text(target[0], target[1], value) if target[0] is not store_handle else f'scale {value:.4g}'
+            if comp in ('clock', 'clock_ref'):
+                attr = ('phase_clock_psd_' if target[1] else 'clock_psd_') + target[2]
+                return f'{target[2]} {getattr(target[0], attr):.4g} ps^2/hr{"^3" if target[2] == "irw" else ""}'
+            if comp == 'trop':
+                return f'rw {target.trop_psd_rw:.4g} ps^2/hr'
+            return f'{value:.3g}'
 
         normal, rhs = antenna_vce_normal(components, basis, fun)
         n_comp = len(components)
@@ -19188,19 +19307,19 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
                 self_trace = 0.5*block_mat.multiply(block_mat).sum()
                 if not normal[k, k] > 1e-8*self_trace:
                     components[k] = components[k][:6] + (False,)
-                    print(f'{label}: no information after the adjustment (absorbed by the estimated parameters); held at {value:.3g}')
+                    print(f'{label}: no information after the adjustment (absorbed by the estimated parameters); held at {component_text(comp, target, value)}')
 
         # hold GNSS C/N0 scales that are collinear with the antenna's floor
         index = {components[k][0]: k for k in range(n_comp)}
         for k, (label, comp, target, _, _, _, estimated) in enumerate(components):
             if comp == 'scale' and estimated and target[2] is not None:
-                floor_k = index.get(label[:-len('scale')] + 'floor')
+                floor_k = index.get(floor_label.get((target[0].antenna_name, target[1])))
                 if floor_k is not None and normal[k, k] > 0 and normal[floor_k, floor_k] > 0:
                     corr = normal[k, floor_k]/np.sqrt(normal[k, k]*normal[floor_k, floor_k])
                     if abs(corr) > ANTENNA_COV_COLLINEAR:
                         store_handle.antenna_scale_held.add(target[2])
                         components[k] = components[k][:6] + (False,)
-                        print(f'{label}: held at {components[k][5]:.3g} (correlation with floor {corr:.3f})')
+                        print(f'{label}: held at {component_text(comp, target, components[k][5])} (correlation with floor {corr:.3f})')
 
         est = np.array([k for k in range(n_comp) if components[k][6]], dtype=int)
         fixed = np.array([k for k in range(n_comp) if not components[k][6]], dtype=int)
@@ -19222,6 +19341,12 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
         new_values = {}
         for k, value_hat in zip(est, estimate):
             label, comp = components[k][0], components[k][1]
+            if comp == 'floor':
+                # a floor may drop by at most ANTENNA_FLOOR_MAX_DROP per iteration: when held process noise over-explains
+                # the residuals (one observation per clock epoch, PSD too large) the NNLS puts the floor at its bound;
+                # whitened with a ~zero floor, the clock then fits every observation and the floor shows no information
+                # from then on (held there, even once the PSDs are estimated)
+                value_hat = max(value_hat, components[k][5]/ANTENNA_FLOOR_MAX_DROP)
             value_hat = max(value_hat, {'scale': 1e-4, 'floor': 1e-12}.get(comp, 1e-3))
             new_values[label] = value_hat if comp in ('scale', 'floor') else np.sqrt(value_hat) # PSD factors (relative) damped toward 1
         # PSDs keep the absolute floors of iterative_weight_adjust_ls_vce (rw 1e-2 ps^2/hr, irw 1e-4 range / 1e-3 phase
@@ -19230,15 +19355,18 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
         for k in est:
             label, comp, target = components[k][0], components[k][1], components[k][2]
             value = new_values[label]
-            if comp in ('scale', 'floor'):
-                setattr(target[0], f'noise_{comp}_{target[1]}', value)
+            if comp == 'floor':
+                for handle in target[0]: # both antennas of a tied floor
+                    setattr(handle, f'noise_floor_{target[1]}', value)
+            elif comp == 'scale':
+                setattr(target[0], f'noise_scale_{target[1]}', value)
             elif comp in ('clock', 'clock_ref'): # clock_ref: the reference's own PSDs (--correlated_ref_clock)
-                antenna_handle, phase_clock = target
-                prefix = 'phase_clock_psd' if phase_clock else 'clock_psd'
-                old_rw = getattr(antenna_handle, prefix + '_rw')
-                setattr(antenna_handle, prefix + '_rw', max(old_rw*value, 1e-2))
-                setattr(antenna_handle, prefix + '_irw', max(getattr(antenna_handle, prefix + '_irw')*value, 1e-3 if phase_clock else 1e-4))
-                applied[label] = getattr(antenna_handle, prefix + '_rw')/old_rw
+                antenna_handle, phase_clock, part = target
+                attr = ('phase_clock_psd_' if phase_clock else 'clock_psd_') + part
+                floor_psd = 1e-2 if part == 'rw' else (1e-3 if phase_clock else 1e-4)
+                old_psd = getattr(antenna_handle, attr)
+                setattr(antenna_handle, attr, max(old_psd*value, floor_psd))
+                applied[label] = getattr(antenna_handle, attr)/old_psd
             elif comp == 'trop':
                 old_rw = target.trop_psd_rw
                 target.trop_psd_rw = max(old_rw*value, 1e-3)
@@ -19247,14 +19375,9 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
         chi_sq = np.sum(fun**2)/(m - len(ls_sol.x))
         print(f'antenna covariance LS-VCE ({observable}) iteration {n_iter}: chi-squared {chi_sq:.3f}, cond(N) {cond:.2e}')
         print_antenna_noise(store_handle, [antenna_handles[idx] for idx in np.unique(layout['ants'])], noise_types)
-        for label, value in applied.items():
-            target = components[index[label]][2]
-            if components[index[label]][1] in ('clock', 'clock_ref'):
-                prefix = 'phase_clock_psd' if target[1] else 'clock_psd'
-                psd_text = f'rw {getattr(target[0], prefix + "_rw"):.4g} ps^2/hr, irw {getattr(target[0], prefix + "_irw"):.4g} ps^2/hr^3'
-            else:
-                psd_text = f'rw {target.trop_psd_rw:.4g} ps^2/hr'
-            print(f'  {label}: {new_values[label]:.4g} ({psd_text})')
+        for label in applied:
+            comp, target = components[index[label]][1], components[index[label]][2]
+            print(f'  {label}: {component_text(comp, target, None)}')
         # convergence: scales relative to themselves, floors relative to max(floor, 1% of the median total row variance
         # of that observable) -- a floor collapsing toward zero is converged -- and process-noise factors relative to 1
         _, _, sigma = antenna_cov_factor(store_handle, antenna_handles, baselines, baseline_handles, phase_delay, phase_only, use_phase_weights)
@@ -19278,8 +19401,125 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
                 break
         prev = current
 
-    return least_squares(res_fcn, state_expanded, jac=jac, method='trf', max_nfev=100, bounds=bounds,
-                         verbose=0, x_scale='jac', xtol=1e-15, args=ls_args)
+    ls_sol = least_squares(res_fcn, state_expanded, jac=jac, method='trf', max_nfev=100, bounds=bounds,
+                           verbose=0, x_scale='jac', xtol=1e-15, args=ls_args)
+    if sol_type == 'GNSS':
+        stats = cn0_fit_bins(store_handle, antenna_handles, baselines, baseline_handles, ls_sol, phase_delay, phase_only, use_phase_weights)
+        print_cn0_fit(stats)
+        plot_cn0_fit(stats, f'{sol_type}_cn0_fit_')
+    return ls_sol
+
+CN0_FIT_BIN_DB = 2.5 # C/N0 bin width of the C/N0 fit diagnostic [dB-Hz]
+CN0_PLOT_MIN_N = 8   # bins with fewer rows are left out of plot_cn0_fit
+
+def cn0_fit_bins(store_handle, antenna_handles, baselines, baseline_handles, ls_sol, phase_delay, phase_only, use_phase_weights):
+    """ Diagnostic of the antenna-based noise model against the data, by C/N0 bin of each antenna's rows (both row
+        ends; GNSS and VLBI antennas, C/N0 of the selected band at each epoch, the first band for ionosphere-free):
+        model variance of the row (all terms) and of the antenna's C/N0 term (GNSS), and the empirical variance from
+        the whitened residuals, sigma_emp^2 = mean(sigma_model^2) * sum(e_w^2) / sum(r), r = 1 - |U_i|^2 the
+        redundancy numbers (U: orthonormal basis of the whitened Jacobian). Rows are taken with their marginal
+        whitening (exact for one observation per (kind, epoch)).
+        Returns per (antenna, observable) a dict: handle, kind, noise_type, gnss, scale, floor [m^2], coeff (a priori
+        C [m^2-Hz] of a single-band C/N0 term, else None), partners {antenna_idx: (handle, mean variance of the
+        partner's row end [m^2])}, bins [(start [dB-Hz], n, model_var, cn0_var (None for VLBI), emp_var)] in m^2. """
+    layout, _, sigma = antenna_cov_factor(store_handle, antenna_handles, baselines, baseline_handles, phase_delay, phase_only, use_phase_weights)
+    fun, jac_w = np.asarray(ls_sol.fun), np.asarray(ls_sol.jac)
+    n_data = layout['n_rows']
+    q_mat, r_mat, _ = scipy_qr(jac_w, mode='economic', pivoting=True)
+    r_diag = np.abs(np.diag(r_mat))
+    rank = int(np.sum(r_diag > r_diag[0]*max(*jac_w.shape)*np.finfo(float).eps)) if len(r_diag) else 0
+    redundancy = 1.0 - np.sum(q_mat[:n_data, :rank]**2, axis=1)
+    e_w = fun[:n_data]
+    stats = []
+    for antenna_idx in np.unique(layout['ants']):
+        handle = antenna_handles[antenna_idx]
+        for kind in np.unique(layout['kinds']):
+            noise_type = kind_noise_type(kind)
+            cn0_all = getattr(handle, 'cn0_series', {}).get(noise_type)
+            if kind == 2 or cn0_all is None:
+                continue # phase weighted as range
+            parts = []
+            for end in range(2):
+                mask = (layout['ants'][:, end] == antenna_idx) & (layout['kinds'] == kind)
+                parts.append((np.where(mask)[0], layout['epochs'][mask, end], layout['ants'][mask, 1 - end], layout['epochs'][mask, 1 - end]))
+            rows, own_epochs, partner, partner_epochs = (np.concatenate(arrays) for arrays in zip(*parts))
+            cn0 = np.asarray(cn0_all, dtype=float)[own_epochs]
+            valid = np.isfinite(cn0)
+            if not np.any(valid):
+                continue
+            scale, floor = antenna_noise_params(handle, noise_type)
+            gnss = not handle.is_VLBI
+            if gnss:
+                own_cn0_var = scale*np.asarray(handle.cp_errors if kind == 1 else handle.pr_errors)[own_epochs]**2
+            partners = {}
+            for partner_idx in np.unique(partner):
+                sel = partner == partner_idx
+                partners[partner_idx] = (antenna_handles[partner_idx],
+                                         float(np.mean(antenna_end_variance(store_handle, antenna_handles[partner_idx], kind, partner_epochs[sel]))))
+            bins = []
+            lo = np.floor(np.min(cn0[valid])/CN0_FIT_BIN_DB)*CN0_FIT_BIN_DB
+            for start in np.arange(lo, np.max(cn0[valid]) + CN0_FIT_BIN_DB, CN0_FIT_BIN_DB):
+                sel = (cn0 >= start) & (cn0 < start + CN0_FIT_BIN_DB)
+                if not np.any(sel):
+                    continue
+                r_sum = np.sum(redundancy[rows[sel]])
+                model_var = np.mean(sigma[rows[sel]]**2)
+                emp_var = model_var*np.sum(e_w[rows[sel]]**2)/r_sum if r_sum > 0 else np.nan
+                bins.append((start, int(np.sum(sel)), model_var, np.mean(own_cn0_var[sel]) if gnss else None, emp_var))
+            coeffs = getattr(handle, 'cn0_coeff', {}).get(noise_type, {})
+            stats.append(dict(handle=handle, kind=kind, noise_type=noise_type, gnss=gnss, scale=scale, floor=floor,
+                              coeff=next(iter(coeffs.values())) if gnss and len(coeffs) == 1 else None,
+                              partners=partners, bins=bins))
+    return stats
+
+def print_cn0_fit(stats):
+    """ The C/N0 fit diagnostic (cn0_fit_bins) as a table per antenna and observable [ps] """
+    to_ps = 1e12/const.c
+    for item in stats:
+        columns = 'model sigma (all terms), ' + ('model sigma (C/N0 term), ' if item['gnss'] else '') + 'empirical sigma'
+        print(f"  C/N0 fit, {item['handle'].antenna_name} {item['noise_type']} ({sum(b[1] for b in item['bins'])} rows): "
+              f"C/N0 bin, n, {columns} [ps]")
+        for start, n, model_var, cn0_var, emp_var in item['bins']:
+            cn0_text = f'  C/N0 term {np.sqrt(cn0_var)*to_ps:8.2f}' if cn0_var is not None else ''
+            print(f'    {start:5.1f}-{start + CN0_FIT_BIN_DB:5.1f} dB-Hz  n {n:4d}  model {np.sqrt(model_var)*to_ps:8.2f}'
+                  f'{cn0_text}  empirical {np.sqrt(emp_var)*to_ps:8.2f}')
+
+def plot_cn0_fit(stats, file_prefix):
+    """ The C/N0 fit diagnostic (cn0_fit_bins) as figures, one per antenna and observable, saved as
+        file_prefix + '<antenna>_<observable>.png': the empirical sigma by C/N0 bin (bins with fewer than
+        CN0_PLOT_MIN_N rows left out) and, for a GNSS antenna with a single-band C/N0 term, the model sigma
+        sqrt(C*10^(-C/N0/10) + floor + partner variance), one curve per baseline partner. The partner variance is the
+        partner's floor plus, for a GNSS partner, its mean C/N0 term over the rows (single GNSS-VLBI baseline: both
+        floors). """
+    to_ps = 1e12/const.c
+    for item in stats:
+        kept = [b for b in item['bins'] if b[1] >= CN0_PLOT_MIN_N]
+        if not kept:
+            continue
+        name = item['handle'].antenna_name
+        fig, ax = plt.subplots()
+        starts = np.array([b[0] for b in kept])
+        emp = np.sqrt([b[4] for b in kept])*to_ps
+        ax.bar(starts + CN0_FIT_BIN_DB/2, emp, width=0.9*CN0_FIT_BIN_DB, color='C0', alpha=0.75, label='empirical', zorder=2)
+        for start, b in zip(starts, kept):
+            ax.annotate(f'n={b[1]}', (start + CN0_FIT_BIN_DB/2, 0), xytext=(0, 3), textcoords='offset points',
+                        ha='center', va='bottom', fontsize=8, color='white', zorder=4)
+        if item['coeff'] is not None:
+            cn0_grid = np.linspace(starts[0], starts[-1] + CN0_FIT_BIN_DB, 200)
+            for count, (partner, partner_var) in enumerate(item['partners'].values()):
+                model = np.sqrt(thermal_variance(item['scale']*item['coeff'], cn0_grid) + item['floor'] + partner_var)*to_ps
+                label = 'model' if len(item['partners']) == 1 else f'model ({partner.antenna_name})'
+                ax.plot(cn0_grid, model, color=f'C{count + 1}', lw=2, label=label, zorder=3)
+            ax.legend()
+        ax.set_xlim(starts[0], starts[-1] + CN0_FIT_BIN_DB)
+        ax.margins(y=0.12)
+        ax.set_ylim(bottom=0)
+        ax.set_title(f"{name} {item['noise_type']}")
+        ax.set_xlabel('C/N0 (dB-Hz)')
+        ax.set_ylabel(r'$\sigma$ (ps)')
+        fig.tight_layout()
+        fig.savefig(file_prefix + re.sub(r'[^A-Za-z0-9._-]', '_', name) + f"_{item['noise_type']}.png")
+        plt.close(fig)
 
 
 def calc_residuals(state, ref_antenna, baselines, store_handle, antenna_handles, \
