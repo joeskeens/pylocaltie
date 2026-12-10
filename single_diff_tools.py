@@ -376,6 +376,22 @@ def num_clock_states(antenna_handle, idx_start, n_epochs, phase=False):
 CLOCK_STEP_NSIG = 4.0      # unwrap_clock_cycles: a clock step is significant beyond this many robust sigmas of the steps
 CLOCK_STEP_MAX_SIGMA = 0.12 # unwrap_clock_cycles: above this robust step sigma (cycles), one cycle is not detectable
 CLOCK_STEP_SPLIT_TOL = 0.2  # unwrap_clock_cycles: a step that arcs span is moved only within this of a whole cycle
+CLOCK_STEP_DATA_TOL = 1e-3  # unwrap_clock_cycles: data residuals may change by this fraction of one cycle
+
+ANTENNA_NOISE_PREFIXES = ('noise_floor_', 'noise_scale_', 'clock_psd_', 'phase_clock_psd_', 'trop_psd_')
+
+def snapshot_antenna_noise(antenna_handles):
+    """ The antenna-covariance weights (floors, C/N0 scales, clock/ZWD PSDs) of each antenna, to restore later """
+    return [(handle, {key: value for key, value in vars(handle).items() if key.startswith(ANTENNA_NOISE_PREFIXES)})
+            for handle in antenna_handles]
+
+def restore_antenna_noise(snapshot):
+    """ Put back weights saved by snapshot_antenna_noise; ones set since then fall back to their defaults """
+    for handle, saved in snapshot:
+        for key in [key for key in vars(handle) if key.startswith(ANTENNA_NOISE_PREFIXES) and key not in saved]:
+            delattr(handle, key)
+        for key, value in saved.items():
+            setattr(handle, key, value)
 
 def clock_cycle_steps(process_cycles, dt=None, nsig=CLOCK_STEP_NSIG, max_sigma=CLOCK_STEP_MAX_SIGMA):
     """ Integer-cycle steps of a stochastic clock series (in cycles).
@@ -580,21 +596,27 @@ def unwrap_clock_cycles(store_handle, state, ls_args, res_fcn, bounds=None):
     n_data = sum(len(baseline_handle.phase_data_idxs) + (0 if phase_only else len(baseline_handle.range_data_idxs))
                  for baseline_handle in baseline_handles)
     ls_args_new = tuple(ls_args[:20]) + (amb_new,)
+    # the size of one whole cycle in the whitened data: the stepped clock against the new integers. The residuals are
+    # whitened, so a fixed tolerance in sigma becomes a sub-micrometre one when the weights are tight (a white noise at
+    # ~0.01 ps); the test is against a fraction of a cycle instead
+    residuals_cycle = np.asarray(res_fcn(state, *ls_args_new))
     residuals_new = np.asarray(res_fcn(state_new, *ls_args_new))
     data_change = np.max(np.abs(residuals_new[:n_data] - residuals_old[:n_data]))
+    one_cycle = np.max(np.abs(residuals_cycle[:n_data] - residuals_new[:n_data]))
+    data_tol = max(1e-2, CLOCK_STEP_DATA_TOL*one_cycle)
     cost_old = 0.5*residuals_old[n_data:]@residuals_old[n_data:]
     cost_new = 0.5*residuals_new[n_data:]@residuals_new[n_data:]
-    if data_change > 1e-2 or cost_new >= cost_old:
+    if data_change > data_tol or cost_new >= cost_old:
         for baseline_handle, (slices, n_amb_state) in zip(baseline_handles, arcs_old):
             baseline_handle.slip_slices_arr = slices
             baseline_handle.n_amb_state = n_amb_state
         res_fcn(state, *ls_args) # restore the handles
-        reason = f'data residuals changed by up to {data_change:.3g} sigma' if data_change > 1e-2 else \
+        reason = f'data residuals changed by up to {data_change:.3g} sigma (one cycle {one_cycle:.3g} sigma)' if data_change > data_tol else \
                  f'clock/ZWD row cost not reduced ({cost_old:.4g} -> {cost_new:.4g})'
         print(f'unwrap_clock_cycles: {reason} -- steps not removed')
         return state, 0, ls_args
-    print(f'unwrap_clock_cycles: {n_removed} step(s) removed; data residuals unchanged (max {data_change:.1e} sigma), '
-          f'clock/ZWD row cost {cost_old:.4g} -> {cost_new:.4g}')
+    print(f'unwrap_clock_cycles: {n_removed} step(s) removed; data residuals unchanged (max {data_change:.1e} sigma, '
+          f'one cycle {one_cycle:.3g} sigma), clock/ZWD row cost {cost_old:.4g} -> {cost_new:.4g}')
     return state_new, n_removed, ls_args_new
 
 def transmitter_antex_code(frequency_hz, system_char):
@@ -16912,7 +16934,7 @@ def detect_unresolved_amb_gnss(store_handle, amb_state, antenna_handles, baselin
 def resolve_float_amb(store_handle, state_expanded, bounds, n_ao_state, n_grav_state, ls_args, res_fcn, jac, sol_type, recursive_amb, L_curve=False):
     """ Resolve the floating point carrier phase ambiguities on each baseline with LAMBDA """
     N_CANDS = 3
-    N_MAX = 100
+    N_MAX = 500
     PS = 0.98
     n_last = 0
     n_fixed = 0

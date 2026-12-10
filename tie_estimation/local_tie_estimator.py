@@ -70,7 +70,8 @@ from single_diff_tools import import_key_gnss, import_vex_gnss, import_data_vlbi
                   write_vda_phase, NavStore, fit_phase_clock_params_grdel, nearest_rinex_ant_code, source_map, \
                   wavelength_at, PREFERRED_IONO_BAND, owns_trop_states, share_site_troposphere, \
                   antenna_noise_params, clock_leader, linked_stochastic_clock, merge_linked_clock_times, num_clock_states, \
-                  unwrap_clock_cycles, cap_phase_clock_psd, shared_clock_leader, iterative_restore_phase
+                  unwrap_clock_cycles, cap_phase_clock_psd, shared_clock_leader, iterative_restore_phase, \
+                  antenna_covariance_active, snapshot_antenna_noise, restore_antenna_noise
 
 MIN_SLICE = 0
 MIN_TROP_DIST = 0.5e3 # 1 km
@@ -2623,6 +2624,9 @@ def lstsq_estimation(sol_type, plot_intermediate_results, ref_antenna, store_han
                        phase_disb_idxs_phfix, combination_type, z_par, iZt) = ls_args
 
     #remove_outliers(residuals, baseline_handles, phase_only)
+    # weights going into the second adjustment: if a clock cycle step is found after it, the step may have driven it
+    # (process noise inflated to take the step up, the white noise collapsing) -- it restarts from these
+    noise_before_second_vce = snapshot_antenna_noise(antenna_handles)
     # second weight adjustment after residuals removed
     if covariance_kernel_phase is None:
         print('re-running iterative weight adjustment')
@@ -2647,6 +2651,9 @@ def lstsq_estimation(sol_type, plot_intermediate_results, ref_antenna, store_han
         state_unwrapped, n_steps, ls_args = unwrap_clock_cycles(store_handle, ls_phfixed_phaseonly_first.x, ls_args, calc_residuals, bounds)
         integer_amb = ls_args[20]
         if n_steps > 0:
+            if covariance_kernel_phase is None and antenna_covariance_active(store_handle):
+                print('restoring the antenna noise from before the second weight adjustment (fitted with the clock step in)')
+                restore_antenna_noise(noise_before_second_vce)
             print('Re-executing phase-only fixed ambiguity solution with the clock cycles unwrapped:', flush=True)
             ls_phfixed_phaseonly_first = least_squares(calc_residuals, state_unwrapped, jac=jac, method='trf',\
                     max_nfev=100, bounds=bounds, verbose=2, x_scale = 'jac', xtol=1e-15,\
