@@ -13365,42 +13365,82 @@ def adjust_stoch_params(store_handle, antenna_handles, baseline_handles, baselin
     return state_expanded, end_range_state, clock_idxs, trop_idxs, disb_idxs, phase_clock_idxs, phase_disb_idxs, amb_state_idxs
 
 
+def irw_enabled(store_handle):
+    """ --include_IRW: the stochastic clocks carry an integrated random walk besides the random walk. Off on the command
+        line by default; a store built without the attribute (scripts, tests) keeps the IRW. """
+    return bool(getattr(store_handle, 'include_irw', True))
+
+def scan_durations(store_handle, times):
+    """ Scan duration D_k [s] of each clock epoch: the averaging window of that epoch's sample, taken as centred on it.
+        Zeroed where it exceeds an adjacent clock interval (shifted reference times in VLBI): the windows of two
+        neighbouring epochs may then overlap, and the sample is treated as a point value. """
+    times = np.asarray(times)
+    durations = np.array([store_handle.duration_dict[time] for time in times], dtype=float)
+    if len(times) > 1:
+        dt = np.diff((times - times[0])/np.timedelta64(1, 's'))
+        adjacent = np.full(len(times), np.inf)
+        adjacent[:-1] = dt
+        adjacent[1:] = np.minimum(adjacent[1:], dt)
+        durations[durations > adjacent] = 0
+    return durations
+
+def rw_increment_cofactor(store_handle, times):
+    """ Cofactor [s] of the random-walk increments du_k = u_{k+1} - u_k of scan-averaged samples, Cov(du) = Phi T:
+            T_kk      = dt_k - (D_k + D_{k+1})/6
+            T_k,k+1   = D_{k+1}/6      (the two increments share the window of epoch k+1)
+        from Herring et al. (1990) Eqs. (C7) and (C10), <tau_i^2> = Phi (t_i - D_i/6) and <tau_1 tau_2> = Phi t_1.
+        The scan averaging lowers each increment's variance by D/6 at both of its ends and correlates neighbouring
+        increments; over a run of intervals the variance of the sum is Phi (t_end - t_start - D_start/6 - D_end/6).
+        Returns (times_sec, dt, diag, off), off of length k-1. """
+    times = np.asarray(times)
+    times_sec = (times - times[0])/np.timedelta64(1, 's') if len(times) > 0 else np.zeros(0)
+    dt = np.diff(times_sec)
+    durations = scan_durations(store_handle, times) if len(times) > 0 else np.zeros(0)
+    diag = dt - (durations[:-1] + durations[1:])/6
+    diag[diag <= 0] = dt[diag <= 0] # not reached: scan_durations keeps D_k <= the adjacent intervals
+    off = durations[1:-1]/6
+    return times_sec, dt, diag, off
+
+def rw_increment_matrix(diag, off):
+    """ The tridiagonal T of rw_increment_cofactor as a dense (k, k) array [s] """
+    T = np.diag(diag)
+    if len(off) > 0:
+        T[np.arange(len(off)), np.arange(1, len(off) + 1)] = off
+        T[np.arange(1, len(off) + 1), np.arange(len(off))] = off
+    return T
+
 def get_process_variance_times(store_handle, antenna_handle, model_type, phase=False, eval_times=None, only_mat=False, clock_mat_type='rw'):
     """ Generate process variance values for a stochastic clock or troposphere model
         See Herring (1990) -- Geodesy by Radio Interferometry (or Joe Skeens' dissertation) for details
+        Clock: the marginal variance of each increment (the diagonal of its covariance). The full covariance, with the
+        neighbouring-increment terms of the scan averaging (rw_increment_cofactor) and of the IRW, is built in
+        clock_process_operator; the diagonal is used only for starting values and the PSD cap.
     """
     if model_type == 'clock':
         if eval_times is not None:
-            duration_arr = np.array([store_handle.duration_dict[time] for time in eval_times[1:]])
-            times_sec = (eval_times-eval_times[0])/np.timedelta64(1, 's')
+            times = np.asarray(eval_times)
         elif phase is False:
-            duration_arr = np.array([store_handle.duration_dict[time] for time in antenna_handle.clock_times[1:]])
-            times_sec = (antenna_handle.clock_times-antenna_handle.clock_times[0])/np.timedelta64(1, 's')
+            times = np.asarray(antenna_handle.clock_times)
         else:
-            duration_arr = np.array([store_handle.duration_dict[time] for time in antenna_handle.phase_clock_times[1:]])
-            times_sec = (antenna_handle.phase_clock_times-antenna_handle.phase_clock_times[0])/np.timedelta64(1, 's')
-
-        times_diff_sec = np.diff(times_sec)
-        duration_arr[times_diff_sec-duration_arr<0] = 0 # sometimes in VLBI we have measurements with a shifted reference time
+            times = np.asarray(antenna_handle.phase_clock_times)
+        times_sec, times_diff_sec, g_rw, _ = rw_increment_cofactor(store_handle, times)
+        duration_arr = scan_durations(store_handle, times)[1:]
+        g_irw = times_diff_sec**2*times_sec[:-1] + times_diff_sec**3/3 + duration_arr**3/120
         if only_mat is True:
             # we need the variance component matrix, not the full process variance
             if clock_mat_type == 'rw':
-                process_variance = times_diff_sec - duration_arr/6
-                if np.any(process_variance<0):
-                    process_variance[process_variance<0] = times_diff_sec
+                process_variance = g_rw
             elif clock_mat_type == 'irw':
                 # marginal variance of each IRW increment (diagonal of the increment covariance; the
                 # off-diagonal terms are in clock_process_operator). Only fit_phase_clock_params_grdel
                 # still uses this, as a diagonal approximation for its starting values.
-                process_variance = times_diff_sec**2*times_sec[:-1] + times_diff_sec**3/3 + duration_arr**3/120
+                process_variance = g_irw
             else:
                 raise ValueError('Unknown clock model type ' + str(clock_mat_type) +' (should be either rw or irw)')
         elif phase is False:
-            process_variance = antenna_handle.clock_psd_irw*(times_diff_sec**2*times_sec[:-1] + times_diff_sec**3/3 + duration_arr**3/120)/FACTOR_IRW \
-                              + antenna_handle.clock_psd_rw*(times_diff_sec - duration_arr/6)/FACTOR_RW
+            process_variance = antenna_handle.clock_psd_irw*g_irw/FACTOR_IRW + antenna_handle.clock_psd_rw*g_rw/FACTOR_RW
         else:
-            process_variance = antenna_handle.phase_clock_psd_irw*(times_diff_sec**2*times_sec[:-1] + times_diff_sec**3/3 + duration_arr**3/120)/FACTOR_IRW \
-                              + antenna_handle.phase_clock_psd_rw*(times_diff_sec - duration_arr/6)/FACTOR_RW
+            process_variance = antenna_handle.phase_clock_psd_irw*g_irw/FACTOR_IRW + antenna_handle.phase_clock_psd_rw*g_rw/FACTOR_RW
 
     elif model_type == 'trop':
         duration_arr = np.array([store_handle.duration_dict[time] for time in antenna_handle.trop_times[1:]])
@@ -13444,9 +13484,10 @@ def cap_phase_clock_psd(store_handle, antenna_handles, baselines, baseline_handl
         with sigma_Delta^2 the variance of the clock increment over interval b of the process model itself
         (clock_process_operator: the diagonal of Cov(du)),
 
-            sigma_Delta^2(dt_b, t_b) = q_rw (dt_b - D_b/6) + q_irw (dt_b^2 t_b + dt_b^3/3),
+            sigma_Delta^2(dt_b, t_b) = q_rw (dt_b - (D_b + D_b+1)/6) + q_irw (dt_b^2 t_b + dt_b^3/3),
 
-        t_b the start of the interval from the first clock epoch (the IRW datum) and D_b the scan duration.
+        t_b the start of the interval from the first clock epoch (the IRW datum) and D_b, D_b+1 the scan durations
+        of its two epochs (rw_increment_cofactor).
         q_rw, q_irw are those of the single-difference clock process (antenna + reference, as in clock_psd_pair).
         If the bound is violated, both PSDs of the pair are scaled by s = (lambda/2n)^2 / max_b sigma_Delta^2, so
         that it holds exactly at the worst interval and the random-walk/integrated-random-walk ratio of the group
@@ -13480,14 +13521,9 @@ def cap_phase_clock_psd(store_handle, antenna_handles, baselines, baseline_handl
         bound = (wavelength_ps/(2*n))**2 # ps^2
 
         # increment variance per interval, as clock_process_operator builds it (hours here: PSDs in ps^2/hr, ps^2/hr^3)
-        times_sec = (times - times[0])/np.timedelta64(1, 's')
-        dt = np.diff(times_sec)
-        durations = np.array([store_handle.duration_dict[time] for time in times[1:]], dtype=float)
-        durations[dt - durations < 0] = 0
-        g_rw = dt - durations/6
-        g_rw[g_rw <= 0] = dt[g_rw <= 0]
+        times_sec, dt, g_rw, _ = rw_increment_cofactor(store_handle, times)
         g_rw = g_rw/3600
-        g_irw = (dt**2*times_sec[:-1] + dt**3/3)/3600**3
+        g_irw = (dt**2*times_sec[:-1] + dt**3/3)/3600**3 if irw_enabled(store_handle) else np.zeros_like(dt)
         q_rw_ref = getattr(ref_handle, 'phase_clock_psd_rw', 0.0) or 0.0
         q_irw_ref = getattr(ref_handle, 'phase_clock_psd_irw', 0.0) or 0.0
         q_rw = antenna_handle.phase_clock_psd_rw + q_rw_ref
@@ -13521,22 +13557,26 @@ def clock_process_operator(store_handle, antenna_handle, ref_handle, phase=False
             b -- integrated random walk carried with its rate c (PSD psd_irw), b_0 = c_0 = 0, i.e. rate known
                  (zero) at the first clock epoch -- the datum of Herring et al. (1990) Appendix B,
                  R(t1,t2) = Phi t1^2 (3 t2 - t1)/6. Any deterministic rate is the global clock polynomial's.
-        Per interval dt the raw pseudo-observations (all with expectation zero) are
-            RW:  (u_{k+1}-u_k) - (b_{k+1}-b_k)                       variance psd_rw  * (dt - D/6)  / FACTOR_RW
-            IRW: L^-1 [b_{k+1}-b_k-dt c_k ; c_{k+1}-c_k],  L L' = M,  variance psd_irw * 1            / FACTOR_IRW
+        The clock samples are scan averages, so the RW increments are correlated between neighbouring intervals:
+        their covariance is q_rw T, T the tridiagonal of rw_increment_cofactor (diagonal dt - (D_k + D_k+1)/6,
+        off-diagonal D_k+1/6). Per interval dt the raw pseudo-observations (all with expectation zero) are
+            RW:  L_T^-1 [(u_{k+1}-u_k) - (b_{k+1}-b_k)],  L_T L_T' = T,   variance psd_rw  * 1  / FACTOR_RW
+            IRW: L^-1 [b_{k+1}-b_k-dt c_k ; c_{k+1}-c_k],  L L' = M,      variance psd_irw * 1  / FACTOR_IRW
         with M = [[dt^3/3, dt^2/2], [dt^2/2, dt]]. Each raw row carries a single variance component, so the
         stochastic model stays linear in (psd_rw, psd_irw) with diagonal cofactors (see clock_process_expansion).
         The auxiliary states (b, c) enter no measurement and are eliminated exactly. What remains is the
-        marginal model for the increments du: Cov(du) = Sigma = q_rw diag(dt - D/6) + q_irw C, with
+        marginal model for the increments du: Cov(du) = Sigma = q_rw T + q_irw C, with
             C_ij = dt_i dt_j (t_i + dt_i/2)  (i < j),   C_ii = dt_i^2 t_i + dt_i^3/3,
         and the returned rows are  s = S u,  S = chol(Sigma)^-1 diff  -- n-1 rows per clock, as before, and
         ||s||^2 equals the minimum of the raw-row cost over (b, c). S is the exact Jacobian.
-        With psd_irw <= 0, S reduces to the random-walk rows diff(u)/sigma.
+        Without an IRW (psd_irw <= 0, or --include_IRW off), S = chol(q_rw T)^-1 diff.
         Returns a dict with S (n-1, n) plus what clock_process_expansion needs.
     """
     times = antenna_handle.phase_clock_times if phase else antenna_handle.clock_times
     times = np.asarray(times)
     psd_rw, psd_irw = clock_psd_pair(antenna_handle, ref_handle, phase)
+    if not irw_enabled(store_handle):
+        psd_irw = 0.0
     key = (bool(phase), psd_rw, psd_irw, len(times), hash(times.tobytes()))
     cache = antenna_handle.__dict__.setdefault('_clock_op_cache', {})
     if key in cache:
@@ -13546,33 +13586,32 @@ def clock_process_operator(store_handle, antenna_handle, ref_handle, phase=False
 
     n = len(times)
     k = max(n - 1, 0)
-    times_sec = (times - times[0])/np.timedelta64(1, 's') if n > 0 else np.zeros(0)
-    dt = np.diff(times_sec)
-    durations = np.array([store_handle.duration_dict[time] for time in times[1:]], dtype=float)
-    durations[dt - durations < 0] = 0 # sometimes in VLBI we have measurements with a shifted reference time
-    g_rw = dt - durations/6
-    g_rw[g_rw <= 0] = dt[g_rw <= 0]
-    sig_rw = np.sqrt(psd_rw*g_rw/FACTOR_RW)
+    times_sec, dt, g_rw, off_rw = rw_increment_cofactor(store_handle, times)
+    T_rw = rw_increment_matrix(g_rw, off_rw)
+    Sigma_rw = psd_rw/FACTOR_RW*T_rw
 
     diff_op = np.zeros((k, n))
     diff_op[np.arange(k), np.arange(k)] = -1.0
     diff_op[np.arange(k), np.arange(k) + 1] = 1.0
 
-    op = dict(psd_rw=psd_rw, psd_irw=psd_irw, dt=dt, g_rw=g_rw, sig_rw=sig_rw, k=k)
-    if psd_irw <= 0 or k == 0:
-        op.update(S=diff_op/sig_rw[:, None], chol=None)
+    has_irw = psd_irw > 0 and k > 0
+    op = dict(psd_rw=psd_rw, psd_irw=psd_irw, dt=dt, g_rw=g_rw, T_rw=T_rw, Sigma_rw=Sigma_rw, k=k, has_irw=has_irw)
+    if k == 0:
+        op.update(S=diff_op, chol=None, chol_rw=None)
     else:
-        q_irw = psd_irw/FACTOR_IRW
-        t_start = times_sec[:-1]
-        mid = t_start + dt/2
-        idx = np.arange(k)
-        earlier = np.minimum.outer(idx, idx)
-        C = np.outer(dt, dt)*mid[earlier]
-        C[idx, idx] = dt**2*t_start + dt**3/3
-        Sigma = q_irw*C
-        Sigma[idx, idx] += sig_rw**2
-        chol = np.linalg.cholesky(Sigma)
-        op.update(S=solve_triangular(chol, diff_op, lower=True), chol=chol)
+        chol_rw = np.linalg.cholesky(Sigma_rw)
+        if not has_irw:
+            chol = chol_rw
+        else:
+            q_irw = psd_irw/FACTOR_IRW
+            t_start = times_sec[:-1]
+            mid = t_start + dt/2
+            idx = np.arange(k)
+            earlier = np.minimum.outer(idx, idx)
+            C = np.outer(dt, dt)*mid[earlier]
+            C[idx, idx] = dt**2*t_start + dt**3/3
+            chol = np.linalg.cholesky(q_irw*C + Sigma_rw)
+        op.update(S=solve_triangular(chol, diff_op, lower=True), chol=chol, chol_rw=chol_rw)
     cache[key] = op
     return op
 
@@ -13587,16 +13626,21 @@ def clock_process_expansion(op):
     """
     if 'E' in op:
         return op
-    k, dt, sig_rw = op['k'], op['dt'], op['sig_rw']
-    if op['chol'] is None:
-        op.update(E=np.eye(k), Q1=np.zeros((k, 0)), sig=sig_rw, cof_rw=op['g_rw']/FACTOR_RW, cof_irw=np.zeros(k))
+    k, dt = op['k'], op['dt']
+    sig_rw = np.full(k, np.sqrt(op['psd_rw']/FACTOR_RW)) # raw RW rows: L_T^-1 (du - db), each of variance psd_rw/FACTOR_RW
+    if not op['has_irw']:
+        # s = chol(q_rw T)^-1 du are already the whitened raw RW rows
+        op.update(E=np.eye(k), Q1=np.zeros((k, 0)), sig=sig_rw, cof_rw=np.full(k, 1.0/FACTOR_RW), cof_irw=np.zeros(k))
         return op
     sig_irw = np.sqrt(op['psd_irw']/FACTOR_IRW)
     m, p = 3*k, 2*k
     Az = np.zeros((m, p))      # whitened, columns: b_1..b_k, then c_1..c_k
     rows = np.arange(k)
-    Az[rows, rows] = -1.0/sig_rw                      # -b_{j+1}
-    Az[rows[1:], rows[1:] - 1] = 1.0/sig_rw[1:]       # +b_j  (b_0 = 0)
+    # whitened RW rows chol_rw^-1 (du - Db b), (Db b)_j = b_{j+1} - b_j with b_0 = 0
+    Db = np.zeros((k, k))
+    Db[rows, rows] = 1.0                              # +b_{j+1}
+    Db[rows[1:], rows[1:] - 1] = -1.0                 # -b_j
+    Az[:k, :k] = -solve_triangular(op['chol_rw'], Db, lower=True)
     # IRW rows: L^-1 = [[1/l11, 0], [-l21/(l11 l22), 1/l22]] applied to [b_{j+1}-b_j-dt_j c_j ; c_{j+1}-c_j]
     l11, l21, l22 = np.sqrt(dt**3/3), np.sqrt(3*dt)/2, np.sqrt(dt)/2
     a_co = 1.0/(l11*sig_irw)                  # first row:  a_co * e1
@@ -13613,11 +13657,11 @@ def clock_process_expansion(op):
     Az[r2[1:], k + j1 - 1] = -b_co[1:]*dt[1:] - d_co[1:]      # -dt_j c_j (from e1), -c_j (from e2)
     Q1, _ = np.linalg.qr(Az)
     lift = np.zeros((m, k))
-    lift[:k] = op['chol']/sig_rw[:, None]             # whitened raw RW rows from s: diag(1/sig) L s
+    lift[:k] = solve_triangular(op['chol_rw'], op['chol'], lower=True) # whitened raw RW rows from s: chol_rw^-1 L s
     E = lift - Q1 @ (Q1.T @ lift)
     op.update(E=E, Q1=Q1,
               sig=np.concatenate((sig_rw, np.full(p, sig_irw))),
-              cof_rw=np.concatenate((op['g_rw']/FACTOR_RW, np.zeros(p))),
+              cof_rw=np.concatenate((np.full(k, 1.0/FACTOR_RW), np.zeros(p))),
               cof_irw=np.concatenate((np.zeros(k), np.full(p, 1.0/FACTOR_IRW))))
     return op
 
@@ -13657,9 +13701,10 @@ def clock_process_rows(store_handle, antenna_handle, ref_handle, clock_values, p
 # The joint prior is used only while the reference PSDs are positive and at least two non-reference antennas carry
 # their own clock process of that type; otherwise every clock keeps its independent prior (clock_process_operator).
 # The reference process's IRW datum is the first clock epoch of the antennas involved (each antenna's own IRW keeps
-# its own first epoch). The reference RW increments are independent on the union of the antennas' epoch grids (dt - D/6
-# per union interval) and are summed over the union intervals each antenna's interval spans, so the joint covariance is
-# positive definite on any grids and identical to clock_process_operator's on a common grid.
+# its own first epoch). The reference RW increments are modeled on the union of the antennas' epoch grids (tridiagonal
+# cofactor of the scan-averaged samples, rw_increment_cofactor) and are summed over the union intervals each antenna's
+# interval spans, so the joint covariance is positive definite on any grids and identical to clock_process_operator's
+# on a common grid.
 # ---------------------------------------------------------------------------------------------------------------------
 REF_CLOCK_PSD_FLOOR = {'rw': 1e-2, 'irw': 1e-3} # ps^2/hr, ps^2/hr^3 (as the phase clock floors of the LS-VCE)
 
@@ -13686,16 +13731,10 @@ def correlated_clock_active(store_handle, antenna_handles, ref_handle, phase=Fal
     return any(psd > 0 for psd in reference_clock_psd(ref_handle, phase))
 
 def _clock_intervals(store_handle, times):
-    """ Interval starts/ends [s from the first epoch], dt and the RW cofactor dt - D/6 of a clock epoch grid (as in
-        clock_process_operator) """
-    times = np.asarray(times)
-    times_sec = (times - times[0])/np.timedelta64(1, 's') if len(times) > 0 else np.zeros(0)
-    dt = np.diff(times_sec)
-    durations = np.array([store_handle.duration_dict[time] for time in times[1:]], dtype=float)
-    durations[dt - durations < 0] = 0 # sometimes in VLBI we have measurements with a shifted reference time
-    g_rw = dt - durations/6
-    g_rw[g_rw <= 0] = dt[g_rw <= 0]
-    return times_sec, dt, g_rw
+    """ Interval starts/ends [s from the first epoch], dt and the RW increment cofactor T [s] (tridiagonal, scan
+        averaging -- rw_increment_cofactor) of a clock epoch grid, as in clock_process_operator """
+    times_sec, dt, diag, off = rw_increment_cofactor(store_handle, times)
+    return times_sec, dt, rw_increment_matrix(diag, off)
 
 def _irw_increment_covariance(starts_a, ends_a, starts_b, ends_b):
     """ Cov(db_a, db_b)/q of IRW increments over intervals [s, e] [s] (datum: b = c = 0 at t = 0), from
@@ -13718,6 +13757,9 @@ def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False)
     grids = [np.asarray(handle.phase_clock_times if phase else handle.clock_times) for handle in antennas]
     own = [(handle.phase_clock_psd_rw, handle.phase_clock_psd_irw) if phase else (handle.clock_psd_rw, handle.clock_psd_irw)
            for handle in antennas]
+    if not irw_enabled(store_handle): # --include_IRW off: random walks only
+        ref_irw = 0.0
+        own = [(own_rw, 0.0) for own_rw, _ in own]
     key = (bool(phase), ref_rw, ref_irw, tuple((id(handle), float(psd[0]), float(psd[1]), len(times), hash(times.tobytes()))
                                                for handle, psd, times in zip(antennas, own, grids)))
     cache = store_handle.__dict__.setdefault('_joint_clock_op_cache', {})
@@ -13727,16 +13769,15 @@ def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False)
         cache.clear()
 
     t0 = min(times[0] for times in grids if len(times) > 0)
-    starts, ends, g_rws, row_ranges, col_ranges, own_blocks, own_rw_blocks, own_irw_blocks = [], [], [], [], [], [], [], []
+    starts, ends, row_ranges, col_ranges, own_blocks, own_rw_blocks, own_irw_blocks = [], [], [], [], [], [], []
     row = col = 0
     for times, (own_rw, own_irw) in zip(grids, own):
-        times_sec, dt, g_rw = _clock_intervals(store_handle, times)
+        times_sec, dt, T_rw = _clock_intervals(store_handle, times)
         k = len(dt)
         offset = (times[0] - t0)/np.timedelta64(1, 's') if len(times) > 0 else 0.0
         starts.append(times_sec[:-1] + offset)
         ends.append(times_sec[1:] + offset)
-        g_rws.append(g_rw)
-        block_rw = np.diag(own_rw*g_rw/FACTOR_RW)
+        block_rw = own_rw/FACTOR_RW*T_rw
         block_irw = np.zeros((k, k))
         if own_irw > 0 and k > 0:
             block_irw = own_irw/FACTOR_IRW*_irw_increment_covariance(times_sec[:-1], times_sec[1:], times_sec[:-1], times_sec[1:])
@@ -13749,18 +13790,18 @@ def joint_clock_operator(store_handle, antenna_handles, ref_handle, phase=False)
         col += len(times)
 
     n_rows, n_cols = row, col
-    # reference RW: independent increments on the union of the antennas' epochs (cofactor dt - D/6 per union interval),
-    # summed over the union intervals each antenna interval spans -- positive semi-definite by construction, and the
-    # operator's own diag(dt - D/6) on identical grids
+    # reference RW: increments on the union of the antennas' epochs (tridiagonal cofactor T of the scan-averaged samples),
+    # summed over the union intervals each antenna interval spans -- the sums telescope to the antenna's own increments,
+    # so this is positive semi-definite by construction and the operator's own T on identical grids
     union = np.unique(np.concatenate(grids))
-    _, _, g_union = _clock_intervals(store_handle, union)
-    aggregate = np.zeros((n_rows, len(g_union)))
+    _, _, T_union = _clock_intervals(store_handle, union)
+    aggregate = np.zeros((n_rows, T_union.shape[0]))
     for times, (r0, r1) in zip(grids, row_ranges):
         first = np.searchsorted(union, times[:-1])
         last = np.searchsorted(union, times[1:])
         for k in range(r1 - r0):
             aggregate[r0 + k, first[k]:last[k]] = 1.0
-    Q_ref_rw = ref_rw/FACTOR_RW*((aggregate*g_union) @ aggregate.T)
+    Q_ref_rw = ref_rw/FACTOR_RW*(aggregate @ T_union @ aggregate.T)
     Q_ref_irw = np.zeros_like(Q_ref_rw)
     if ref_irw > 0: # the IRW covariance of point samples is exact on any grids
         starts_all, ends_all = np.concatenate(starts), np.concatenate(ends)
@@ -13806,12 +13847,12 @@ def joint_clock_whitened_cofactors(op):
 
 def clock_whitened_cofactors(op):
     """ Whitened cofactors (A_rw, A_irw) [-] of the rows S u of a clock_process_operator block, for the LS-VCE of the
-        antenna-based covariance: A_rw = L^-1 diag(sig_rw^2) L^-T, A_irw = L^-1 q_irw C L^-T = I - A_rw (Sigma = L L').
+        antenna-based covariance: A_rw = L^-1 q_rw T L^-T, A_irw = L^-1 q_irw C L^-T = I - A_rw (Sigma = L L').
         A_irw is None without an IRW. """
     k = op['k']
-    if op['chol'] is None:
+    if not op['has_irw']:
         return np.eye(k), None
-    left = solve_triangular(op['chol'], np.diag(op['sig_rw']**2), lower=True)
+    left = solve_triangular(op['chol'], op['Sigma_rw'], lower=True)
     A_rw = solve_triangular(op['chol'], left.T, lower=True).T
     A_rw = 0.5*(A_rw + A_rw.T)
     return A_rw, np.eye(k) - A_rw
@@ -13826,7 +13867,7 @@ def initialize_reference_clock_psd(store_handle, antenna_handles, ref_handle, ph
     prefix = 'phase_clock_psd' if phase else 'clock_psd'
     antennas = correlated_clock_antennas(antenna_handles, ref_handle, phase)
     floors = {'rw': 1e-2, 'irw': 1e-3 if phase else 1e-4}
-    for comp in ('rw', 'irw'):
+    for comp in (('rw', 'irw') if irw_enabled(store_handle) else ('rw',)):
         start = 0.5*min(getattr(handle, prefix + '_' + comp) for handle in antennas)
         start = max(start, REF_CLOCK_PSD_FLOOR[comp])
         setattr(ref_handle, prefix + '_' + comp, start)
@@ -15605,7 +15646,8 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
             ax.plot(times_sec, np.sqrt(AVAR_q), linestyle='--',
                     label='white noise' + (f' (incl. C/N0 term at {CN0_REPORT_DBHZ:g} dB-Hz)' if cn0_var > 0 else ''))
             ax.plot(times_sec, np.sqrt(AVAR_rw), linestyle='--', label='random walk')
-            ax.plot(times_sec, np.sqrt(AVAR_irw), linestyle='--', label='integrated random walk')
+            if phi_irw > 0:
+                ax.plot(times_sec, np.sqrt(AVAR_irw), linestyle='--', label='integrated random walk')
             ax.set_xlabel('averaging time (sec)')
             ax.set_ylabel('ADEV (ps/s)')
             ax.set_title('clock model ADEV (' + antenna_handle.antenna_name + ')')
@@ -17816,11 +17858,24 @@ def fit_phase_clock_params_grdel(ls_sol, clock_idxs, store_handle, ls_args, idx_
         g_irw = get_process_variance_times(store_handle, ant, 'clock', True,
                                            only_mat=True, clock_mat_type='irw')
         G = np.column_stack([g_rw/FACTOR_RW, g_irw/FACTOR_IRW])   # m^2 per PSD unit
+        fit_irw = irw_enabled(store_handle)
+        if not fit_irw: # --include_IRW off: a random walk only
+            G[:, 1] = 0.0
 
         # --- LS-VCE with P_perp = I: iterated 2-parameter GLS -----------
         phi = np.array([max(ant.phase_clock_psd_rw, 1e-2),
-                        max(ant.phase_clock_psd_irw, 1e-4)])
+                        max(ant.phase_clock_psd_irw, 1e-4) if fit_irw else 0.0])
         for _ in range(MAX_ITER):
+            if not fit_irw:
+                s = G[:, 0]*phi[0]
+                col = G[:, 0]/s
+                phi_new = np.array([col @ (omega/s) / (col @ col), 0.0])
+                N = np.array([[col @ col]])
+                converged = abs(phi_new[0] - phi[0]) < TOL*abs(phi[0])
+                phi = phi_new
+                if converged:
+                    break
+                continue
             s  = G @ phi
             Gw = G / s[:, None]
             N  = Gw.T @ Gw
@@ -17835,7 +17890,7 @@ def fit_phase_clock_params_grdel(ls_sol, clock_idxs, store_handle, ls_args, idx_
 
         # --- the residual model sums ant + ref (see note 3) -------------
         ant.phase_clock_psd_rw  = max(phi[0], 1e-2)
-        ant.phase_clock_psd_irw = max(phi[1], 1e-4)
+        ant.phase_clock_psd_irw = max(phi[1], 1e-4) if fit_irw else 0.0
         print(f'{ant.antenna_name}: phase clock psd rw {ant.phase_clock_psd_rw:.4g} ps^2/hr, '
               f'irw {ant.phase_clock_psd_irw:.4g} ps^2/hr^3, cond(N) {np.linalg.cond(N):.3g}, '
               f'ratio to range rw {phi[0]/ant.clock_psd_rw:.4g}')
@@ -17864,7 +17919,7 @@ def iterative_weight_adjust_ls_vce(
         return iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls_args, res_fcn, jac, sol_type, observable, no_PSD)
     max_iter, tol_var = 20, 1e-4
     FIT_RW = True   # estimate the clock random-walk PSD (else held at its current value, its variance known)
-    FIT_IRW = True  # estimate the clock integrated-random-walk PSD (else held, likewise)
+    FIT_IRW = irw_enabled(store_handle) # estimate the clock integrated-random-walk PSD (else held, likewise; zero without --include_IRW)
 
     ref_antenna, baselines = ls_args[0], ls_args[1]
     antenna_handles, baseline_handles = ls_args[3], ls_args[9]

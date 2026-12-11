@@ -328,6 +328,13 @@ def add_args_to_parser(parser_in):
                          default=False,
                          help="Use a stochastic (Kalman filter-like) model for clock bias. Replaces clock_poly_length",
                          )
+    parser.add_argument("--include_IRW",
+                         action="store_true",
+                         default=False,
+                         help="With --stochastic_clock, give each clock an integrated random walk (PSD estimated by LS-VCE) in "
+                              "addition to the random walk. Off by default: random walk only, with the session-scale rate "
+                              "left to the global clock polynomial (--global_linear_clock/--global_quadratic_clock)",
+                         )
     parser.add_argument("--no_phase_restore",
                          action="store_true",
                          default=False,
@@ -3177,6 +3184,7 @@ if __name__ == '__main__':
     store_handle.grdel_clock_apriori = args.grdel_clock_apriori
     store_handle.phase_restore = not args.no_phase_restore
     store_handle.phase_clock_cap_n = args.phase_clock_cap_n
+    store_handle.include_irw = args.include_IRW
     store_handle.mw_widelane = not args.no_mw_widelane
     store_handle.antenna_covariance = args.antenna_covariance
     store_handle.antenna_cov_snr_scale = args.antenna_cov_snr_scale
@@ -3297,6 +3305,11 @@ if __name__ == '__main__':
             antenna_handle = AntennaInfo(antenna_name, antenna_position, antenna_type, bulk_clock, 0, args.dither_phase, tropModel) 
         else:
             antenna_handle = AntennaInfo(antenna_name, antenna_position, antenna_type, bulk_clock, 0, args.dither_phase) 
+
+        if not args.include_IRW:
+            # random-walk clocks only (--include_IRW off)
+            antenna_handle.clock_psd_irw = 0
+            antenna_handle.phase_clock_psd_irw = 0
 
         if antenna_name == args.ref_antenna:
             # remove stochastic model PSD scalings for reference antenna
