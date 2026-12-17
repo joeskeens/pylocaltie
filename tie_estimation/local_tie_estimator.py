@@ -380,6 +380,13 @@ def add_args_to_parser(parser_in):
                          default=False,
                          help="Plot intermediate analysis results. WARNING: LOTS of plots.",
                          )
+    parser.add_argument("--output_residuals",
+                         action="store_true",
+                         default=False,
+                         help="Write the unweighted postfit residuals of each analyzed solution to "
+                              "<sol_type>_<solution>_residuals[_ionofree].csv (columns: time_gps, baseline, source, "
+                              "observable [range/phase], residual_m).",
+                         )
     parser.add_argument("--recursive_amb",
                          action="store_true",
                          default=False,
@@ -3182,6 +3189,7 @@ if __name__ == '__main__':
             args.iono_free, args.iono_freq, args.analytical_delay, args.stochastic_clock, args.stochastic_trop, args.global_linear_clock,\
             args.global_quadratic_clock, args.estimate_disb, args.estimate_phase_disb)
     store_handle.grdel_clock_apriori = args.grdel_clock_apriori
+    store_handle.output_residuals = args.output_residuals
     store_handle.phase_restore = not args.no_phase_restore
     store_handle.phase_clock_cap_n = args.phase_clock_cap_n
     store_handle.include_irw = args.include_IRW

@@ -113,12 +113,8 @@ C = 299792458.0
 
 # --- layer 1: PRN range -> system letter (stable; Bernese's own encoding) ---
 def system_of(prn):
-    if   prn < 100: return 'G'   # GPS
-    elif prn < 200: return 'R'   # GLONASS
-    elif prn < 300: return 'E'   # Galileo
-    elif prn < 400: return 'C'   # BeiDou
-    elif prn < 500: return 'J'   # QZSS
-    else:           return 'S'   # SBAS
+    # must agree with bernese_prn_to_satid: Bernese numbers BeiDou 401-499
+    return bernese_prn_to_satid(prn)[0]
 
 # --- nominal carrier frequencies [Hz] by RINEX band, per system -------------
 # value = base frequency; GLONASS L1/L2 are FDMA (handled separately).
@@ -133,14 +129,28 @@ FREQ = {
 
 # --- layer 2: which two bands were differenced, PER SYSTEM (read from the run) ---
 # This is the L4 signal pair Bernese used. Set from OBSERV.SEL / the OUT FREQ table.
-BAND_PAIR = {'G': (1, 2), 'E': (1, 5), 'C': (2, 7), 'J': (1, 2)}  
+BAND_PAIR = {'G': (1, 2), 'E': (1, 5), 'J': (1, 2)}
+# BeiDou, from OBSERV.SEL (L1: L1P L1D L1X L2I; L2: L5P L5D L5X L6I): BDS-3 (C19 and up)
+# tracks B1C/B2a, the first choices; BDS-2 (C01-C18) has neither, so falls back to B1I/B3I.
+# Assumes both receivers track B1C/B2a for every BDS-3 satellite -- check the RINEX headers.
+BDS3_FIRST_PRN = 19
+BAND_PAIR_BDS2 = (2, 6)   # B1I / B3I
+BAND_PAIR_BDS3 = (1, 5)   # B1C / B2a
+
+def band_pair(prn):
+    sys, num = bernese_prn_to_satid(prn)
+    if sys == 'C':
+        return BAND_PAIR_BDS3 if num >= BDS3_FIRST_PRN else BAND_PAIR_BDS2
+    return BAND_PAIR.get(sys)       # None: no L4 pair for this system
 
 def freqs_for_prn(prn, glo_k=None):
     sys = system_of(prn)
     if sys == 'R':                                  # GLONASS FDMA
         if glo_k is None: return None
         return (1602.0e6 + glo_k*0.5625e6, 1246.0e6 + glo_k*0.4375e6)
-    b1, b2 = BAND_PAIR[sys]
+    pair = band_pair(prn)
+    if pair is None: return None
+    b1, b2 = pair
     f1, f2 = FREQ[sys].get(b1), FREQ[sys].get(b2)
     return None if (f1 is None or f2 is None) else (f1, f2)
 
@@ -214,6 +224,8 @@ def solve_epoch(epoch_recs):
         D[i, seen[r.sat2]] = -1.0
         rhs[i] = r.value
     D[-1, :] = 1.0                        # zero-mean constraint, RHS already 0
+    # NOTE: DDs are within-system, so each system's level is free; min-norm lstsq
+    # returns every system zero-mean. correct_iono() sets the per-system datum.
     sd, *_ = np.linalg.lstsq(D, rhs, rcond=None)
     return {sats[j]: sd[j] for j in range(nsat)}
 
@@ -1098,8 +1110,19 @@ def correct_iono(antenna_handles, nav_store, baseline_objs, ionex_store, iono_fi
                 # absolute = SIP stochastic residual + per-satellite GIM dSTEC
                 I_bar = gim_sd
             else:
-                # L4R path: per-epoch SD mean datum (scalar)
-                I_bar = float(gim_sd.mean())
+                # L4R path: per-epoch, PER-SYSTEM SD mean datum. Bernese forms DDs
+                # only within a system, so each system's SD level is undetermined
+                # by the DDs (solve_epoch's min-norm solution leaves every system
+                # zero-mean). Re-centre each system over the satellites kept after
+                # the elevation mask and give it that system's own GIM mean.
+                sysc = np.array([bernese_prn_to_satid(sv)[0] for sv in keep_sv])
+                stec_vals = stec_epoch.values.astype(float).copy()
+                gim_vals = gim_sd.values
+                for sc in np.unique(sysc):
+                    m = sysc == sc
+                    stec_vals[m] += gim_vals[m].mean() - stec_vals[m].mean()
+                stec_epoch = stec_epoch.copy(data=stec_vals)
+                I_bar = 0.0
             stec_epoch = (stec_epoch + I_bar).expand_dims(time=[time])
             stec_epochs.append(stec_epoch)
 

@@ -1208,6 +1208,11 @@ def _expand_schedule_gnss(rinex_files, full_data, sim_data_rate, sources_ra_dec,
     antennas_full = []
     nscans = 0
     sub_array = scan_stations is not None and antenna_names is not None
+    # epoch -> antennas already holding it. Slices are end-inclusive, so the last epoch of a scan
+    # is also the first epoch of a back-to-back scan; a multi-satellite (GNSS receiver) RINEX has
+    # both satellites there and would give that epoch twice. The earlier scan keeps it.
+    assigned_epochs = {}
+    n_dup = 0
     if sub_array:
         schedule_names = set().union(*scan_stations)
         missing = [name for name in antenna_names if name.upper() not in schedule_names]
@@ -1272,6 +1277,13 @@ def _expand_schedule_gnss(rinex_files, full_data, sim_data_rate, sources_ra_dec,
         if len(times_arr) > 0:
             nscans += 1
         for time in times_arr:
+            time = np.datetime64(time, 'ns')
+            held = assigned_epochs.get(time)
+            if held is not None and (not sub_array or len(held & scan_antennas) > 0):
+                n_dup += 1
+                continue # epoch already belongs to the previous scan of these antennas
+            assigned_epochs[time] = (held | scan_antennas) if (sub_array and held is not None) else \
+                                    (set(scan_antennas) if sub_array else True)
             datetime_array_full.append(time)
             source_array_full.append(src)
             if len(ra_array) > 0:
@@ -1279,6 +1291,8 @@ def _expand_schedule_gnss(rinex_files, full_data, sim_data_rate, sources_ra_dec,
             if sub_array:
                 antennas_full.append(scan_antennas)
     print('Number of scans: ' + str(nscans))
+    if n_dup > 0:
+        print(str(n_dup) + ' epoch(s) shared by consecutive scans assigned to the earlier scan')
     if len(point_ra_dec_full) == 0 or all(point[0] is None for point in point_ra_dec_full):
         point_ra_dec_full = None
  
@@ -2709,10 +2723,6 @@ def parse_vda_file(file_path, desired_band, antenna_names):
             raise ValueError(f"Source index missing for scan {scan_idx}.")
         source_name = source_indices.get(source_idx, f"Source_{source_idx}")
 
-        if obs_datetime.hour< 8:
-            # TEMP -- JAXA hack
-            continue
-
         observation = {
             'datetime': obs_datetime,
             'source': source_name,
@@ -2782,7 +2792,6 @@ def write_vda_phase(baseline_observations, input_vda, output_vda, int_amb, basel
                         full_amb = int_amb[idx_pt + slip_idx]
                     else:
                         full_amb = 0 # zero out other point so they can be identified as outliers immediately
-                    breakpoint()
                     # now put the genie back in the bottle -- write the modified line
                     pos = 0
                     for field in parts[:6]:  # everything before value (DATA.1, N_PHAMB, values[0-3])
@@ -14233,6 +14242,61 @@ def plot_residual_skyplot(antenna1_handle, antenna2_handle, epochs, residuals, o
     fig.savefig(filename)
     plt.close(fig)
 
+def write_baseline_residuals(store_handle, antenna_handles, baselines, baseline_handles, residuals, phase_delay, phase_only,
+                             use_phase_weights, filename):
+    """ Write the unweighted postfit residuals of every baseline to a CSV file, one row per observation:
+        time (GPS, ISO 8601), baseline (antenna2-antenna1, as in the plots), source, observable ('range' or 'phase'),
+        residual (m). Slices the residual vector and removes the weights exactly as the plotting loop of
+        analyze_ls_solution does.
+
+        args:
+            residuals: weighted residual vector (output of antenna_cov_marginal), baselines concatenated in order,
+                       range before phase within a baseline
+            phase_delay: residual vector holds phase residuals
+            phase_only: residual vector holds only phase residuals
+    """
+    rows = []
+    num_samples = 0
+    for jdx, baseline in enumerate(baselines):
+        antenna1_handle = antenna_handles[baseline[0]]
+        antenna2_handle = antenna_handles[baseline[1]]
+        baseline_handle = baseline_handles[jdx] if len(baseline_handles) > 0 else None
+        segments = [] # (observable, epochs, weight matrix) in residual-vector order
+        if phase_delay is False:
+            if baseline_handle is None:
+                epochs = np.intersect1d(antenna1_handle.times_gps, antenna2_handle.times_gps)
+                weight_mat = get_obs_weights(store_handle, antenna1_handle, antenna2_handle, 'range')
+            else:
+                epochs = baseline_handle.datetime_array[baseline_handle.range_data_idxs]
+                weight_mat = get_obs_weights(store_handle, antenna1_handle, antenna2_handle, 'range',
+                                             baseline_handle.range_data_idxs, baseline_handle)
+            segments.append(('range', epochs, weight_mat))
+        else:
+            if phase_only is False:
+                segments.append(('range', baseline_handle.datetime_array[baseline_handle.range_data_idxs],
+                                 get_obs_weights(store_handle, antenna1_handle, antenna2_handle, 'range',
+                                                 baseline_handle.range_data_idxs, baseline_handle)))
+            segments.append(('phase', baseline_handle.datetime_array[baseline_handle.phase_data_idxs],
+                             get_obs_weights(store_handle, antenna1_handle, antenna2_handle, 'phase',
+                                             baseline_handle.phase_data_idxs, baseline_handle, use_phase_weights)))
+
+        src_dict = source_map(baseline_handle if baseline_handle is not None else antenna1_handle, store_handle)
+        baseline_name = antenna2_handle.antenna_name + '-' + antenna1_handle.antenna_name
+        for observable, epochs, weight_mat in segments:
+            n_obs = len(epochs)
+            values = np.linalg.solve(weight_mat, residuals[num_samples:num_samples + n_obs])
+            num_samples += n_obs
+            epoch_strs = np.datetime_as_string(np.asarray(epochs).astype('datetime64[ns]'), unit='ns')
+            for epoch, epoch_str, value in zip(epochs, epoch_strs, values):
+                rows.append((epoch_str, baseline_name, src_dict.get(epoch, ''), observable, value))
+
+    with open(filename, 'w') as f:
+        f.write('time_gps,baseline,source,observable,residual_m\n')
+        for epoch_str, baseline_name, source, observable, value in rows:
+            f.write(f'{epoch_str},{baseline_name},{source},{observable},{value:.6f}\n')
+    print(f'wrote {len(rows)} residuals to {filename}')
+
+
 def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_idxs, disb_idxs, ls_sol, store_handle, antenna_handles, sol_name, baselines,\
                         n_ao_state, baseline_handles=[], phase_delay=False, phase_only=False, phase_clock_idxs=[], phase_disb_idxs=[], use_phase_weights=False, integer_amb=[]):
     """Analyze the least-squares solution, print formal sigmas, plot relevant residuals"""
@@ -14485,6 +14549,11 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
         #chi_sq = np.sum(residuals_cs**2)/(len(residuals_cs)-len(ls_sol.x))
         chi_sq = np.sum(ls_sol.fun**2)/(len(ls_sol.fun)-len(ls_sol.x))
         print(f'chi-squared: {chi_sq:.3f}')
+
+    if getattr(store_handle, 'output_residuals', False):
+        write_baseline_residuals(store_handle, antenna_handles, baselines, baseline_handles, residuals, phase_delay, \
+                                 phase_only, use_phase_weights, \
+                                 sol_type+'_'+sol_name+'_residuals'+('_ionofree' if iono_free is True else '')+'.csv')
 
     if plot_results is False:
         return
