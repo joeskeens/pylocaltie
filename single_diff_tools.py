@@ -37,7 +37,7 @@ import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib import colors
 from matplotlib.ticker import ScalarFormatter
-from scipy.optimize import least_squares, nnls
+from scipy.optimize import least_squares as scipy_least_squares, nnls
 from scipy.interpolate import make_interp_spline, interp1d, make_smoothing_spline
 from scipy.signal import savgol_filter, medfilt
 from scipy.stats import linregress
@@ -692,8 +692,7 @@ def nearest_rinex_ant_code(frequency_hz):
         args:
             frequency_hz: frequency in Hz
         returns:
-            code: nearest frequency code, e.g. 'G02'
-            offset_hz: frequency_hz minus that code's carrier (signed)
+            carrier frequency [Hz] of the nearest code (a key of FREQ_TO_RINEX_ANT)
     """
     index = int(np.argmin(np.abs(_ANT_FREQS - float(frequency_hz))))
     return _ANT_FREQS[index]
@@ -1643,7 +1642,8 @@ def read_psolve_file(psolve_file):
     data_by_sta = {}
     
     # Define the keywords to extract
-    keywords = ["TIM_BEG", "SNR", "SRT_off", "FRT_off_1", "The_gr", "Tot_gr_1", "Tot_phs_1", "Elev_1", "Azim_1", "Ref_frq_1", "Err_gr_1", "Ef_dur1"]
+    keywords = ["TIM_BEG", "SNR", "SRT_off", "FRT_off_1", "The_gr", "Tot_gr_1", "Tot_phs_1", "Elev_1", "Azim_1", "Ref_frq_1", "Err_gr_1", "Ef_dur1",
+                "Tot_gr_2", "Tot_phs_2", "Ref_frq_2", "Err_gr_2", "Ef_dur2", "Eff_frq_grp_1", "Eff_frq_grp_2"]
     baselines = []
     # Open the file and read line by line
     with open(psolve_file, "r") as file:
@@ -1670,6 +1670,13 @@ def read_psolve_file(psolve_file):
 
                 data_by_sta[sta_pair]["SRT"].append(srt)
                 data_by_sta[sta_pair]["Sou"].append(sou_match.group(1))
+                # SNR of the second band: the second field after "SNR:" (PIMA writes ***** when it overflows)
+                snr2_match = re.search(r"SNR:\s*\S+\s+(\S+)", line)
+                data_by_sta[sta_pair].setdefault("SNR_2", [])
+                try:
+                    data_by_sta[sta_pair]["SNR_2"].append(float(snr2_match.group(1)))
+                except (AttributeError, ValueError):
+                    data_by_sta[sta_pair]["SNR_2"].append(20000)
                 # Extract and store the values for each keyword
                 for key in keywords:
                     value_match = re.search(rf"{key}\s*[:=]\s*([-\d\.]+(?:[DdEe][+-]?\d+)?)", line)
@@ -1682,9 +1689,62 @@ def read_psolve_file(psolve_file):
     return data_by_sta, baselines
 
 
-def import_data_vlbi(fringe_file, antennas, baselines, rinex_sats, key_file=None):
+VLBI_SNR_MIN = 100     # import_data_vlbi: minimum fringe SNR (both bands with --iono_free)
+VLBI_WL_FRAC_MAX = 0.25 # import_data_vlbi: drop dual-band observations whose wide-lane is further than this from an integer
+
+def vlbi_band_carriers(ref_frq_1, ref_frq_2, iono_freq):
+    """ Order the two PIMA bands as (first, second) of the ionosphere-free pair.
+
+        The carrier of each band is the GNSS frequency nearest its reference frequency plus ~half the band
+        (as for the single-band case). The first band is the one on L1/E1; the second must match --iono_freq.
+
+        returns: (index of the first band, index of the second band) in (1, 2), carriers (f1, f2) [Hz]
+    """
+    carriers = {1: nearest_rinex_ant_code(ref_frq_1+16e6), 2: nearest_rinex_ant_code(ref_frq_2+16e6)}
+    first = [band for band, carrier in carriers.items() if carrier == BAND_FREQ['L1']]
+    if len(first) != 1:
+        raise ValueError(f'--iono_free with VLBI fringes: need exactly one band on L1/E1, band carriers are '
+                         f'{carriers[1]/1e6:.2f} and {carriers[2]/1e6:.2f} MHz')
+    first = first[0]
+    second = 3 - first
+    if iono_freq != 'preferred' and carriers[second] != BAND_FREQ[iono_freq]:
+        raise ValueError(f'--iono_freq {iono_freq} ({BAND_FREQ[iono_freq]/1e6:.2f} MHz) does not match the second '
+                         f'fringe band ({carriers[second]/1e6:.2f} MHz)')
+    return first, second, carriers[first], carriers[second]
+
+def vlbi_widelane_fix(f_a, f_b, g_a, g_b, phase_a, phase_b, group_a, group_b):
+    """ Per-observation Melbourne-Wubbena wide-lane of two fringe bands, fixed onto the second band's phase.
+
+        args:
+            f_a, f_b: phase reference frequencies of the bands [Hz]
+            g_a, g_b: effective ionosphere frequencies of the group delays (scalar or per observation) [Hz]
+            phase_a, phase_b: phase delays [m], integers taken from each band's own group delay
+            group_a, group_b: group delays [m]
+        returns:
+            phase_b with the wide-lane integer applied (so N_a - N_b is consistent), integers, fractional part
+            (after the bias), wide-lane bias [cycles]
+
+        The stations' instrumental delays differ between the bands, so the wide-lane of a baseline sits a constant
+        fraction of a cycle off integer (about -0.2 cycle on KATH12M-YARRA12M). That bias is estimated (circular
+        mean) and taken out before rounding; what is left of it in the ionosphere-free phase is a constant, absorbed
+        by the phase clock offset.
+    """
+    wavelength_w = const.c/(f_a-f_b)
+    phase_w = (f_a*phase_a - f_b*phase_b)/(f_a-f_b)
+    group_n = (g_a*group_a + g_b*group_b)/(g_a+g_b)
+    n_w_float = (phase_w-group_n)/wavelength_w
+    bias = np.angle(np.mean(np.exp(2j*np.pi*n_w_float)))/(2*np.pi) if len(n_w_float) > 0 else 0.0
+    n_w = np.rint(n_w_float-bias)
+    # +1 cycle on band b lowers the wide-lane phase by one wide-lane wavelength
+    return phase_b + const.c/f_b*n_w, n_w, n_w_float-bias-n_w, bias
+
+def import_data_vlbi(fringe_file, antennas, baselines, rinex_sats, key_file=None, iono_free=False, iono_freq='preferred'):
     """
     Read key file and fringe file, output good data
+
+    With iono_free both fringe bands are read: the band on L1/E1 becomes the first (group_delays, phase_delays) and
+    the other the second (group_delays_dual, phase_delays_dual). The second band's phase integers are tied to the
+    first's with the per-observation wide-lane, so the ionosphere-free phase carries one narrow-lane ambiguity.
     """
     data_by_sta, baselines_ps = read_psolve_file(fringe_file)
     
@@ -1732,9 +1792,34 @@ def import_data_vlbi(fringe_file, antennas, baselines, rinex_sats, key_file=None
         dur = np.array(data['Ef_dur1'])
         grdel_err = np.array(data['Err_gr_1'])
         phdel_err = 1/(2*np.pi*frq*SNR_obs)
+        eff_grp = np.array(data['Eff_frq_grp_1']) if len(data.get('Eff_frq_grp_1', [])) == len(frq) else frq.copy()
+        if iono_free:
+            # band 1 / band 2 as written by PIMA -> first (L1/E1) / second band of the ionosphere-free pair
+            bands = {1: dict(gr=np.array(data['Tot_gr_1']), ph=np.array(data['Tot_phs_1']), frq=np.array(data['Ref_frq_1']),
+                             err=np.array(data['Err_gr_1']), snr=np.array(data['SNR']), dur=np.array(data['Ef_dur1']),
+                             eff=np.array(data['Eff_frq_grp_1'])),
+                     2: dict(gr=np.array(data['Tot_gr_2']), ph=np.array(data['Tot_phs_2']), frq=np.array(data['Ref_frq_2']),
+                             err=np.array(data['Err_gr_2']), snr=np.array(data['SNR_2']), dur=np.array(data['Ef_dur2']),
+                             eff=np.array(data['Eff_frq_grp_2']))}
+            band_a, band_b, carrier_a, carrier_b = vlbi_band_carriers(bands[1]['frq'][0], bands[2]['frq'][0], iono_freq)
+            if jdx == 0:
+                print(f'Ionosphere-free fringes: band {band_a} ({bands[band_a]["frq"][0]/1e6:.1f} MHz ref, carrier '
+                      f'{carrier_a/1e6:.2f}) with band {band_b} ({bands[band_b]["frq"][0]/1e6:.1f} MHz ref, carrier '
+                      f'{carrier_b/1e6:.2f})', flush=True)
+            group_delays, phase_delays, frq = bands[band_a]['gr'], bands[band_a]['ph'], bands[band_a]['frq']
+            grdel_err, dur, eff_grp = bands[band_a]['err'], bands[band_a]['dur'], bands[band_a]['eff']
+            group_delays_b, phase_delays_b, frq_b = bands[band_b]['gr'], bands[band_b]['ph'], bands[band_b]['frq']
+            grdel_err_b, eff_grp_b = bands[band_b]['err'], bands[band_b]['eff']
+            SNR_obs = bands[band_a]['snr']
+            SNR_b = bands[band_b]['snr']
+            phdel_err = 1/(2*np.pi*frq*SNR_obs)
+            phdel_err_b = 1/(2*np.pi*frq_b*SNR_b)
         
         # take only good data
-        use_idxs = np.argwhere(SNR_obs > 100) # limit to 100 SNR
+        if iono_free:
+            use_idxs = np.argwhere(np.minimum(SNR_obs, SNR_b) > VLBI_SNR_MIN)
+        else:
+            use_idxs = np.argwhere(SNR_obs > VLBI_SNR_MIN) # limit to 100 SNR
         
         # further restrict with a quick group delay check
         test = (group_delays-np.median(group_delays))
@@ -1752,6 +1837,10 @@ def import_data_vlbi(fringe_file, antennas, baselines, rinex_sats, key_file=None
         sources = sources[use_idxs]
         grdel_err = grdel_err[use_idxs]
         phdel_err = phdel_err[use_idxs]
+        eff_grp = eff_grp[use_idxs]
+        if iono_free:
+            group_delays_b, phase_delays_b, frq_b = group_delays_b[use_idxs], phase_delays_b[use_idxs], frq_b[use_idxs]
+            grdel_err_b, phdel_err_b, eff_grp_b = grdel_err_b[use_idxs], phdel_err_b[use_idxs], eff_grp_b[use_idxs]
 
         # take only observations with corresponding ephemeris
         idxs_eph = []
@@ -1774,6 +1863,28 @@ def import_data_vlbi(fringe_file, antennas, baselines, rinex_sats, key_file=None
         dur = dur[idxs_eph]
         grdel_err = grdel_err[idxs_eph]*const.c
         phdel_err = phdel_err[idxs_eph]*const.c
+        eff_grp = eff_grp[idxs_eph]
+        if iono_free:
+            group_delays_b, phase_delays_b, frq_b = group_delays_b[idxs_eph], phase_delays_b[idxs_eph], frq_b[idxs_eph]
+            grdel_err_b, phdel_err_b = grdel_err_b[idxs_eph]*const.c, phdel_err_b[idxs_eph]*const.c
+            eff_grp_b = eff_grp_b[idxs_eph]
+            # wide-lane between the bands, each band's phase integer taken from its own group delay; observations
+            # whose wide-lane is not near an integer are dropped here, before the epochs are registered
+            gr_a_m, gr_b_m = group_delays*const.c, group_delays_b*const.c
+            ph_a_m = (phase_delays/(2*np.pi) + np.rint(gr_a_m*frq/const.c))*const.c/frq
+            ph_b_m = (phase_delays_b/(2*np.pi) + np.rint(gr_b_m*frq_b/const.c))*const.c/frq_b
+            _, n_w, frac_w, bias_w = vlbi_widelane_fix(frq[0], frq_b[0], eff_grp, eff_grp_b, ph_a_m, ph_b_m, gr_a_m, gr_b_m)
+            keep = np.abs(frac_w) <= VLBI_WL_FRAC_MAX
+            print(f'{antenna1}-{antenna2}: wide-lane bias {bias_w:+.3f} cycles; fractional part about it RMS '
+                  f'{np.sqrt(np.mean(frac_w[keep]**2)):.3f} cycles (kept); {np.sum(~keep)} of {len(keep)} observations '
+                  f'beyond {VLBI_WL_FRAC_MAX} cycles dropped', flush=True)
+            group_delays, phase_delays, dt_psolve, SRT_off, FRT = group_delays[keep], phase_delays[keep], \
+                    dt_psolve[keep], SRT_off[keep], FRT[keep]
+            sources, frq, dur, grdel_err, phdel_err, eff_grp = sources[keep], frq[keep], dur[keep], grdel_err[keep], \
+                    phdel_err[keep], eff_grp[keep]
+            group_delays_b, phase_delays_b, frq_b, grdel_err_b, phdel_err_b, eff_grp_b = group_delays_b[keep], \
+                    phase_delays_b[keep], frq_b[keep], grdel_err_b[keep], phdel_err_b[keep], eff_grp_b[keep]
+            n_w = n_w[keep]
         
         # correct datetime from scan reference time (TAI) to GPS time
         dt_ref = []
@@ -1829,11 +1940,29 @@ def import_data_vlbi(fringe_file, antennas, baselines, rinex_sats, key_file=None
         wavelength = const.c/frq
         amb_int = np.rint(group_delays/wavelength)
         phase_delays = (phase_delays/(2*np.pi) + amb_int) * wavelength
+        if iono_free:
+            group_delays_b = group_delays_b*const.c
+            wavelength_b = const.c/frq_b
+            phase_delays_b = (phase_delays_b/(2*np.pi) + np.rint(group_delays_b/wavelength_b)) * wavelength_b
+            # the group-chosen integers differ between bands by the ionosphere (and noise in the weaker band's group
+            # delay); tie them with the wide-lane so the ionosphere-free phase has a single narrow-lane ambiguity
+            phase_delays_b = phase_delays_b + wavelength_b*n_w
+            # ionosphere-free coefficients: phase at the bands' reference frequencies, group at PIMA's effective
+            # ionosphere frequencies for group delay
+            coeff_grp_a = eff_grp**2/(eff_grp**2-eff_grp_b**2)
+            coeff_grp_b = -eff_grp_b**2/(eff_grp**2-eff_grp_b**2)
+            coeff_ph_a = frq[0]**2/(frq[0]**2-frq_b[0]**2)
+            coeff_ph_b = -frq_b[0]**2/(frq[0]**2-frq_b[0]**2)
+            grdel_err = np.sqrt((coeff_grp_a*grdel_err)**2 + (coeff_grp_b*grdel_err_b)**2)
+            phdel_err = np.sqrt((coeff_ph_a*phdel_err)**2 + (coeff_ph_b*phdel_err_b)**2)
         # use frq[0] assuming frq is all the same frequency; could be broken in the future
         baseline_handle = BaselineInfo(datetime_array, frq[0])
-        baseline_handle.prepare_vlbi(group_delays, phase_delays, grdel_err, phdel_err)
+        if iono_free:
+            baseline_handle.prepare_vlbi(group_delays, phase_delays, grdel_err, phdel_err, group_delays_b, phase_delays_b)
+            baseline_handle.prepare_vlbi_dual(frq_b[0], coeff_grp_a, coeff_grp_b)
+        else:
+            baseline_handle.prepare_vlbi(group_delays, phase_delays, grdel_err, phdel_err)
         baseline_handle.hold_sources([source.strip() for source in sources])
-        #baseline_handle.prepare_vlbi(group_delays, phase_delays, grdel_err, phdel_err, group_delays_dual, phase_delays_dual)
         baseline_handles.append(baseline_handle)
         baselines_final.append(baseline)
 
@@ -4089,7 +4218,7 @@ def write_SINEX(sol_type, sol_name, ls_sol, store_handle,
     # ------------------------------------------------------------------
     J = ls_sol.jac
     NtN = J.T @ J
-    cov_all = pinv(NtN) if np.linalg.cond(NtN) > 1e9 else np.linalg.inv(NtN)
+    cov_all = pinv(NtN) if cond_normal(normal=NtN) > 1e9 else np.linalg.inv(NtN)
     cov_all *= _unit_variance(ls_sol.fun, ls_sol.x)
 
     n_flt = len(antenna_handles) - 1
@@ -5075,6 +5204,50 @@ class BaselineInfo(object):
         if len(group_delays_dual)>0 and len(phase_delays_dual)>0:
             self.group_delays_dual = group_delays_dual
             self.phase_delays_dual = phase_delays_dual
+
+    def prepare_vlbi_dual(self, f2, coeff_group_a, coeff_group_b):
+        """ Second fringe band for an ionosphere-free VLBI solution (group_delays_dual/phase_delays_dual from
+            prepare_vlbi). f1/f2 are the bands' phase reference frequencies; the group delays combine with the
+            per-observation coefficients from PIMA's effective ionosphere frequencies. The wide-lane is fixed at
+            import, so the ionosphere-free phase carries one ambiguity of the narrow-lane wavelength c/(f1+f2).
+        """
+        self.f2 = f2
+        self.wavelength_dual = const.c/f2
+        self.iono_free = True
+        self.vlbi_dual_band = True
+        self.coeff_group_a = np.asarray(coeff_group_a, dtype=float)
+        self.coeff_group_b = np.asarray(coeff_group_b, dtype=float)
+        self.comb_wavelength = const.c/(self.f1+self.f2)
+        self.combination_type = 'IF'
+
+    def if_phase(self, phase_a, phase_b):
+        """ Ionosphere-free combination of first/second band phase delays (data or model) [m] """
+        denom = self.f1**2-self.f2**2
+        return (self.f1**2*np.asarray(phase_a, dtype=float) - self.f2**2*np.asarray(phase_b, dtype=float))/denom
+
+    def if_group(self, group_a, group_b):
+        """ Ionosphere-free combination of first/second band group delays [m] """
+        return self.coeff_group_a*np.asarray(group_a, dtype=float) + self.coeff_group_b*np.asarray(group_b, dtype=float)
+
+    def vlbi_group_obs(self, iono_free):
+        """ Group delay observable of a VLBI baseline: the ionosphere-free combination for dual-band data """
+        if iono_free and getattr(self, 'vlbi_dual_band', False):
+            return self.if_group(self.group_delays, self.group_delays_dual)
+        return self.group_delays
+
+    def vlbi_phase_obs_model(self, iono_free):
+        """ Phase delay data (a copy) and model of a VLBI baseline, and the wavelength of their ambiguity """
+        if iono_free and getattr(self, 'vlbi_dual_band', False):
+            return self.if_phase(self.phase_delays, self.phase_delays_dual), \
+                   self.if_phase(self.phase_delay_model, self.phase_delay_model_dual), self.comb_wavelength
+        return np.array(self.phase_delays, dtype=float), self.phase_delay_model, self.wavelength
+
+    def add_vlbi_amb(self, idxs, n_amb):
+        """ Add n_amb ambiguities to the phase delays idxs: on both bands for dual-band data, which moves the
+            ionosphere-free phase by n_amb narrow-lane wavelengths and keeps the wide-lane """
+        self.phase_delays[idxs] = self.phase_delays[idxs] + self.wavelength*n_amb
+        if getattr(self, 'vlbi_dual_band', False):
+            self.phase_delays_dual[idxs] = self.phase_delays_dual[idxs] + self.wavelength_dual*n_amb
 
     def hold_sources(self, source_array):
         """ Hold the source observed at each epoch of datetime_array (sub-arrays observe
@@ -7280,7 +7453,8 @@ class GNSSTKStores(object):
                 f2 = self.iono_f2(RSID.systemChar())
                 freq2_ant = FREQ_TO_RINEX_ANT[f2] # receiver antenna
                 freq2 = transmitter_antex_code(f2, RSID.systemChar()) # satellite antenna
-                wavelength_2 = const.c/f2
+                # dual-band fringes: the second band's phase is referenced to its band reference frequency
+                wavelength_2 = getattr(baseline_handle, 'wavelength_dual', const.c/f2)
 
             # find satellite position, pointing vector at receive time
             sat_xvt = self.nav_store.get_xvt(RSID, common_time)
@@ -7428,7 +7602,9 @@ class GNSSTKStores(object):
                     T, P, H = antenna2_handle.interpolate_weather(times_gps[idx])
                     antenna2_handle.tropModel.setWeather(T, P, H)
                     antenna2_handle.tropModel.setHumidity(H)
-                elif getattr(antenna1_handle.tropModel, 'test_trop', False) is not None:
+                elif getattr(antenna1_handle.tropModel, 'test_trop', False) and \
+                        getattr(baseline_handle, 'pressure_1', None) is not None:
+                    # in situ pressure exists only for NGS-card input
                     antenna1_handle.tropModel.P_insitu = baseline_handle.pressure_1[idx]
                     antenna2_handle.tropModel.P_insitu = baseline_handle.pressure_2[idx]
 
@@ -7515,7 +7691,13 @@ class GNSSTKStores(object):
 
             # we need to add the modeled troposphere and clock offset to mirror the real PR measurement
             if phase_only is False:
-                if self.iono_free is True:
+                if self.iono_free is True and getattr(baseline_handle, 'vlbi_dual_band', False):
+                    # same combination coefficients as the fringe group delays (PIMA effective frequencies)
+                    group_model = baseline_handle.coeff_group_a[idx]*(delay + PCV_delay2-PCV_delay1) \
+                            + baseline_handle.coeff_group_b[idx]*(delay_dual + PCV_dual_delay2-PCV_dual_delay1) \
+                            + (trop_delay2-trop_delay1) + clock_offset \
+                            - (dt_therm2-dt_therm1) + (grav_delay2-grav_delay1) + (cc_delay2-cc_delay1)
+                elif self.iono_free is True:
                     group_model = float(IonosphereFreeRange([f1, f2], [delay + PCV_delay2-PCV_delay1, \
                             delay_dual + PCV_dual_delay2-PCV_dual_delay1])) + (trop_delay2-trop_delay1) + clock_offset \
                             - (dt_therm2-dt_therm1) + (grav_delay2-grav_delay1) + (cc_delay2-cc_delay1)
@@ -12236,19 +12418,9 @@ def find_diff_meas_phase(antenna1_handle, antenna2_handle, baseline_handle, \
     return residuals_phase
 
 def find_diff_meas_phase_vlbi(baseline_handle, amb_state, combination_type='WL', iono_free=False):
-    """ Calculate the phase measurement residuals for a given baseline """
-    phase_delay_model = baseline_handle.phase_delay_model
-   
-    # get data and model carrier phase observations
-    if iono_free is True:
-        phase_delays = baseline_handle.combination_model(baseline_handle.phase_delays, \
-                baseline_hande.phase_delays_dual, combination_type) # deepcopy to avoid changing elements in baseline array
-        phase_delay_dual_model = baseline_handle.phase_delay_dual_model  
-        phase_delay_model = baseline_handle.combination_model(phase_delay_model, phase_delay_dual_model, combination_type)
-        wavelength = baseline_handle.comb_wavelength
-    else:
-        phase_delays = deepcopy(baseline_handle.phase_delays) # deepcopy to avoid changing elements in baseline array
-        wavelength = baseline_handle.wavelength
+    """ Calculate the phase measurement residuals for a given baseline (dual-band fringes: the ionosphere-free
+        combination, wide-lane fixed at import, so combination_type is not used) """
+    phase_delays, phase_delay_model, wavelength = baseline_handle.vlbi_phase_obs_model(iono_free)
 
     # subtract float or integer ambiguities from data
     slip_slices_arr = baseline_handle.slip_slices_arr
@@ -14330,7 +14502,8 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
     
     J = ls_sol.jac  # Jacobian of the solution
     #J = J[:len(residuals_obs),:]
-    if np.linalg.cond(J.T@ J) > 1e9:
+    cond_J = cond_normal(J)
+    if cond_J > 1e9:
         cov_matrix_full = pinv(J.T @ J)
     else:
         cov_matrix_full = np.linalg.inv(J.T @ J)
@@ -14358,7 +14531,7 @@ def analyze_ls_solution(sol_type, plot_results, ref_antenna, clock_idxs, trop_id
     count_grav = 0
     print('\n')
     print('For solution ' + sol_name +':')
-    print("Condition number: {:.2e}".format(np.linalg.cond(ls_sol.jac.T@ls_sol.jac)))
+    print("Condition number: {:.2e}".format(cond_J))
     for idx, antenna_handle in enumerate(antenna_handles):
         times_gps = antenna_handle.times_gps
         time_deltas_full = (times_gps - times_gps[0])/np.timedelta64(1, 's')
@@ -16964,18 +17137,8 @@ def detect_unresolved_amb_vlbi(iono_free, amb_state, baseline_handles, combinati
     for jdx, baseline_handle in enumerate(baseline_handles): # generate differential measurements on the baselines
         times_diff = (baseline_handle.datetime_array-baseline_handle.datetime_array[0])/np.timedelta64(1, 's')         
      
-        phase_delay_model = baseline_handle.phase_delay_model
-   
-        # get data and model carrier phase observations
-        if iono_free is True:
-            phase_delays = baseline_handle.combination_model(baseline_handle.phase_delays, \
-                    baseline_hande.phase_delays_dual, combination_type) # deepcopy to avoid changing elements in baseline array
-            phase_delay_dual_model = baseline_handle.phase_delay_dual_model  
-            phase_delay_model = baseline_handle.combination_model(phase_delay_model, phase_delay_dual_model, combination_type)
-            wavelength = baseline_handle.comb_wavelength
-        else:
-            phase_delays = deepcopy(baseline_handle.phase_delays) # deepcopy to avoid changing elements in baseline array
-            wavelength = baseline_handle.wavelength
+        # get data and model carrier phase observations (a copy -- the baseline arrays are not changed)
+        phase_delays, phase_delay_model, wavelength = baseline_handle.vlbi_phase_obs_model(iono_free)
 
         # subtract float or integer ambiguities from data
         slip_slices_arr = baseline_handle.slip_slices_arr
@@ -16983,7 +17146,7 @@ def detect_unresolved_amb_vlbi(iono_free, amb_state, baseline_handles, combinati
             phase_delays[slip_slice] = phase_delays[slip_slice] + wavelength_at(wavelength, slip_slice)*amb_state[idx]
 
         sigma_pd, use_idxs_pd = find_sigmas(phase_delays-phase_delay_model)
-        slips = slip_detect_full(baseline_handle.f1, phase_delays, phase_delay_model, times_diff)
+        slips = slip_detect_full(baseline_handle.f1, phase_delays, phase_delay_model, times_diff, wavelength=wavelength)
         if len(slips) > 0:
             slips = np.intersect1d(slips,np.argwhere(use_idxs_pd)) # take only non-outlier slips
             slips = np.intersect1d(slips, baseline_handle.phase_data_idxs)
@@ -17272,7 +17435,7 @@ def resolve_float_amb(store_handle, state_expanded, bounds, n_ao_state, n_grav_s
                           phase_delay, phase_only, use_amb_state, amb_state_idxs, use_phase_weights, \
                           tikhonov_lambda, cont_penalty, phase_clock_idxs, phase_disb_idxs, combination_type))
                 J = ls_phfloat.jac  # Jacobian of the solution
-                cov_cond = np.linalg.cond(J.T@J)
+                cov_cond = cond_normal(J)
                 iter_cond += 1
                 print('iter_cond:' + str(iter_cond))
                 print(iter_cond)
@@ -17435,6 +17598,10 @@ def resolve_float_amb(store_handle, state_expanded, bounds, n_ao_state, n_grav_s
                     a_fixed = np.round(iZt.dot(z_fixed))
             else:
                 print('Too many ambiguities for LAMBDA. Using integer bootstrapping.')
+                d_cond = np.ravel(D)
+                p_single = 2*norm.cdf(1/(2*np.sqrt(np.maximum(d_cond, 1e-300)))) - 1
+                print(f'bootstrapped success rate of all {len(z_hat)}: {LAMBDA.SR_IB_2(D):.3g}; expected number correct '
+                      f'{np.sum(p_single):.0f} (median conditional sigma {np.sqrt(np.median(d_cond)):.2f} cycles)', flush=True)
                 if recursive_amb is True:
                     z_fixed = LAMBDA.bootstrap(z_hat, L)
                     a_fixed = np.round(iZt.dot(z_fixed))
@@ -19267,6 +19434,141 @@ def whitened_component(layout, chols, m, end_fcn, row_fcn=None):
     block_mat.eliminate_zeros()
     return block_mat
 
+def sparse_gauss_newton(res_fcn, x0, jac, bounds, args=(), max_iter=10, rtol=1e-10, reuse_jac=False):
+    """ Gauss-Newton least squares on the sparse normal equations, for an (almost) linear problem started near its
+        minimum, e.g. inside LS-VCE where only the weights change between solves. The Jacobian from jac is dense but
+        very sparse (each row touches a few clock/troposphere epochs, an ambiguity and the station coordinates); it
+        is converted to CSC, columns are scaled to unit norm, and the scaled normal matrix is factorized with a sparse
+        LU (COLAMD ordering), with a 1e-12 ridge so that parameters without information (e.g. an absorbed ZWD) stay
+        put. Replaces method='trf', which does a dense SVD of the full Jacobian per iteration (O(m n^2)).
+        Stops without another model evaluation when the reduction the step predicts is below rtol*cost (at the
+        minimum to working precision); otherwise backtracking halves the step if the cost increases.
+        reuse_jac: chord iterations -- the Jacobian and its factorization from x0 are kept (one jac call; the
+        returned jac is the one at x0). For re-solves where the linearization point hardly moves.
+        With finite bounds it falls back to scipy's trf.
+        Returns a scipy OptimizeResult with x, fun, jac (dense), grad, cost, initial_cost, nfev, njev, nit, status,
+        optimality.
+    """
+    from scipy.optimize import OptimizeResult
+    from scipy.sparse.linalg import splu
+    x = np.array(x0, dtype=float)
+    lb, ub = (np.broadcast_to(np.asarray(b, dtype=float), x.shape) for b in bounds)
+    if np.any(np.isfinite(lb)) or np.any(np.isfinite(ub)):
+        return scipy_least_squares(res_fcn, x, jac=jac, method='trf', max_nfev=100, bounds=bounds,
+                                   verbose=0, x_scale='jac', xtol=1e-15, args=args)
+    fun = np.asarray(res_fcn(x, *args), dtype=float)
+    cost = initial_cost = 0.5*(fun @ fun)
+    jac_x = np.asarray(jac(x, *args), dtype=float)
+    nfev, njev, nit, status = 1, 1, 0, 0
+    factor = None
+    for _ in range(max_iter):
+        if factor is None:
+            jac_s = scipy_sparse.csc_matrix(jac_x)
+            col = np.sqrt(np.asarray(jac_s.multiply(jac_s).sum(axis=0))).ravel()
+            col[col == 0] = 1.0
+            jac_d = (jac_s @ scipy_sparse.diags(1.0/col)).tocsc()
+            normal = (jac_d.T @ jac_d).tocsc()
+            eye = scipy_sparse.identity(normal.shape[0], format='csc')
+            for ridge in (1e-12, 1e-9, 1e-6):
+                try:
+                    factor = splu(normal + ridge*eye)
+                except RuntimeError: # exactly singular factor
+                    continue
+                if np.all(np.isfinite(factor.solve(np.ones(normal.shape[0])))):
+                    break
+                factor = None
+            if factor is None:
+                status = -1
+                break
+        grad = jac_d.T @ fun
+        step_d = -factor.solve(grad)
+        if not np.all(np.isfinite(step_d)):
+            status = -1
+            break
+        j_step = jac_d @ step_d
+        predicted = -(grad @ step_d) - 0.5*(j_step @ j_step)
+        if predicted <= rtol*max(cost, np.finfo(float).tiny):
+            status = 1 # at the minimum: the step would not change the cost
+            break
+        step = step_d/col
+        t = 1.0
+        for _ in range(6):
+            x_new = x + t*step
+            fun_new = np.asarray(res_fcn(x_new, *args), dtype=float)
+            cost_new = 0.5*(fun_new @ fun_new)
+            nfev += 1
+            if cost_new <= cost*(1 + 1e-12):
+                break
+            t *= 0.5
+        else:
+            status = 2 # no decrease along the Gauss-Newton direction: at the minimum to working precision
+            break
+        reduction = cost - cost_new
+        x, fun, cost = x_new, fun_new, cost_new
+        nit += 1
+        if not reuse_jac:
+            jac_x = np.asarray(jac(x, *args), dtype=float)
+            njev += 1
+            factor = None
+        if reduction <= rtol*max(cost, np.finfo(float).tiny):
+            status = 2
+            break
+    grad_x = jac_x.T @ fun
+    return OptimizeResult(x=x, fun=fun, jac=jac_x, grad=grad_x, cost=cost, initial_cost=initial_cost, nfev=nfev, njev=njev, nit=nit, status=status,
+                          success=status > 0, optimality=float(np.max(np.abs(grad_x))) if fun.size else 0.0,
+                          active_mask=np.zeros(len(x), dtype=int),
+                          message='sparse Gauss-Newton: ' + ('converged' if status > 0 else 'failed'))
+
+
+def least_squares(fun, x0, jac='2-point', bounds=(-np.inf, np.inf), method='trf', args=(), kwargs=None, verbose=0,
+                  max_nfev=None, **options):
+    """ Drop-in for scipy.optimize.least_squares in this package: an unbounded trf problem with an analytical
+        Jacobian is solved with sparse_gauss_newton (sparse LU of the normal equations) instead of trf's dense SVD of
+        the full Jacobian in every iteration; everything else (finite bounds, finite-difference Jacobians, robust
+        losses, other methods) and a Gauss-Newton failure go to scipy. PYLOCALTIE_DENSE_LSQ=1 restores scipy for all. """
+    kwargs = {} if kwargs is None else kwargs
+    lb, ub = (np.asarray(b, dtype=float) for b in bounds)
+    use_gn = (method == 'trf' and callable(jac) and not kwargs and options.get('loss', 'linear') == 'linear'
+              and options.get('jac_sparsity') is None and not np.any(np.isfinite(lb)) and not np.any(np.isfinite(ub))
+              and os.environ.get('PYLOCALTIE_DENSE_LSQ', '0') in ('', '0'))
+    if use_gn:
+        sol = sparse_gauss_newton(fun, x0, jac, bounds, args, max_iter=min(max_nfev or 50, 50))
+        if sol.success:
+            if verbose:
+                print(f'sparse Gauss-Newton: {sol.nit} iterations, {sol.nfev} function / {sol.njev} Jacobian evaluations, '
+                      f'cost {sol.initial_cost:.4e} -> {sol.cost:.4e}, first-order optimality {sol.optimality:.2e}', flush=True)
+            return sol
+        print('sparse Gauss-Newton failed (singular normal equations); falling back to scipy trf', flush=True)
+    return scipy_least_squares(fun, x0, jac=jac, bounds=bounds, method=method, args=args, kwargs=kwargs, verbose=verbose,
+                               max_nfev=max_nfev, **options)
+
+
+def cond_normal(jac=None, normal=None):
+    """ 2-norm condition number of the normal matrix N = J'J (or of a given symmetric positive semidefinite N) from its
+        extreme eigenvalues: Lanczos (eigsh) on N and on N^-1 through a sparse LU, in place of np.linalg.cond's SVD of
+        the dense n x n matrix. inf if N is singular to working precision. Relative accuracy ~1e-4 (a diagnostic and
+        threshold test, not an exact value). """
+    from scipy.sparse.linalg import eigsh, splu, LinearOperator, ArpackNoConvergence
+    if normal is None:
+        jac_s = scipy_sparse.csc_matrix(np.asarray(jac, dtype=float))
+        normal = (jac_s.T @ jac_s).tocsc()
+    else:
+        normal = scipy_sparse.csc_matrix(normal)
+    n = normal.shape[0]
+    if n < 64:
+        return float(np.linalg.cond(normal.toarray()))
+    try:
+        lam_max = eigsh(normal, k=1, which='LA', return_eigenvectors=False, tol=1e-6)[0]
+        factor = splu(normal)
+        inverse = LinearOperator((n, n), matvec=factor.solve, dtype=float)
+        inv_max = eigsh(inverse, k=1, which='LA', return_eigenvectors=False, tol=1e-6)[0]
+    except (RuntimeError, ArpackNoConvergence):
+        return np.inf
+    if not (np.isfinite(inv_max) and inv_max > 0):
+        return np.inf
+    return float(lam_max*inv_max)
+
+
 def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls_args, res_fcn, jac, sol_type, observable='range', no_PSD=False):
     """ LS-VCE of the antenna-based covariance: per antenna and observable a floor variance; with
         --antenna_cov_snr_scale the SNR scales (GNSS: C/N0 scale per GNSS antenna; VLBI: one fringe formal error scale);
@@ -19294,8 +19596,10 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
 
     prev = None
     for n_iter in range(max_iter):
-        ls_sol = least_squares(res_fcn, state_expanded, jac=jac, method='trf', max_nfev=100, bounds=bounds,
-                               verbose=0, x_scale='jac', xtol=1e-15, args=ls_args)
+        # only the weights change between iterations: re-solve from the previous solution with sparse Gauss-Newton
+        # (a dense trf solve does an SVD of the full Jacobian per iteration)
+        ls_sol = sparse_gauss_newton(res_fcn, state_expanded, jac, bounds, ls_args, reuse_jac=True)
+        state_expanded = ls_sol.x
         layout, chols, _ = antenna_cov_factor(store_handle, antenna_handles, baselines, baseline_handles, phase_delay, phase_only, use_phase_weights)
         fun, jac_w = np.asarray(ls_sol.fun), np.asarray(ls_sol.jac)
         m, n_data = len(fun), layout['n_rows']
@@ -19547,6 +19851,7 @@ def iterative_weight_adjust_antenna_vce(store_handle, state_expanded, bounds, ls
                 break
         prev = current
 
+    # final solve with the converged weights, started from the last solution
     ls_sol = least_squares(res_fcn, state_expanded, jac=jac, method='trf', max_nfev=100, bounds=bounds,
                            verbose=0, x_scale='jac', xtol=1e-15, args=ls_args)
     if sol_type == 'GNSS':
@@ -19915,7 +20220,7 @@ def calc_residuals(state, ref_antenna, baselines, store_handle, antenna_handles,
             # residual includes pseudorange and carrier phase difference
             if phase_only is False:
                 if store_handle.sol_type == 'VLBI':
-                    residuals_baseline = baseline_handle.group_delays-baseline_handle.group_delay_model
+                    residuals_baseline = baseline_handle.vlbi_group_obs(store_handle.iono_free)-baseline_handle.group_delay_model
                     residuals_baseline = residuals_baseline[baseline_handle.range_data_idxs]
                 elif store_handle.sol_type == 'GNSS':
                     residuals_baseline = find_diff_meas(antenna1_handle, antenna2_handle, baseline_handle, store_handle)
@@ -19950,7 +20255,8 @@ def calc_residuals(state, ref_antenna, baselines, store_handle, antenna_handles,
             residuals_baseline = np.concatenate((residuals_baseline, residuals_baseline_phase))
         else:
             if store_handle.sol_type == 'VLBI':
-                residuals_baseline = (baseline_handle.group_delays-baseline_handle.group_delay_model)[baseline_handle.range_data_idxs]
+                residuals_baseline = (baseline_handle.vlbi_group_obs(store_handle.iono_free) \
+                        -baseline_handle.group_delay_model)[baseline_handle.range_data_idxs]
             elif store_handle.sol_type == 'GNSS':
                 if len(baseline_handles)>0:
                     residuals_baseline = find_diff_meas(antenna1_handle, antenna2_handle, baseline_handle, store_handle)

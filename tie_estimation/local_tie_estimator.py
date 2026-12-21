@@ -47,7 +47,7 @@ import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib import colors
 from matplotlib.ticker import ScalarFormatter
-from scipy.optimize import least_squares
+from single_diff_tools import least_squares # unbounded trf problems: sparse Gauss-Newton
 from scipy.interpolate import make_interp_spline
 from scipy.stats import linregress, mode
 import scipy.constants as const
@@ -571,15 +571,15 @@ def define_amb_state_vlbi(store_handle, baseline_handles):
     for jdx, baseline_handle in enumerate(baseline_handles): # generate differential measurements on the baselines
         source_array = [source_map(baseline_handle, store_handle)[time] for time in baseline_handle.datetime_array]
         times_diff = (baseline_handle.datetime_array-baseline_handle.datetime_array[0])/np.timedelta64(1, 's')         
-        if store_handle.iono_free: # get float ambiguity for combination
-            phase_delays = baseline_handle.combination_model(baseline_handle.phase_delays, \
-                               baseline_hande.phase_delays_dual, combination_type) 
-            phase_delay_model = baseline_handle.phase_delay_model
-            phase_delay_dual_model = baseline_handle.phase_delay_dual_model  
-            phase_delay_model = baseline_handle.combination_model(phase_delay_model, phase_delay_dual_model, combination_type)
-            slips, m_Bw_arr, threshod_arr = slip_detect_MW(baseline_handle.f1, baseline_handle.f2, baseline_handle.phase_delays, \
-                    baseline_handle.phase_delays_dual, baseline_handle.group_delays, baseline_handle.group_delays_dual, times_diff, source_array, plot=True)
-            N_float = construct_float_amb(phase_delays, phase_delay_model, baseline_handle.comb_wavelength)
+        if store_handle.iono_free: # dual-band: ionosphere-free combination, wide-lane fixed at import
+            phase_if, phase_model_if, wavelength_nl = baseline_handle.vlbi_phase_obs_model(True)
+            amb_int = np.rint((phase_model_if-phase_if)/wavelength_nl)
+            amb_int_total = np.concatenate((amb_int_total, amb_int))
+            baseline_handle.add_vlbi_amb(slice(None), amb_int) # both bands: keeps the wide-lane
+            phase_if, phase_model_if, wavelength_nl = baseline_handle.vlbi_phase_obs_model(True)
+            slips = slip_detect_single_freq(baseline_handle.f1+baseline_handle.f2, phase_if, phase_model_if, \
+                     times_diff, source_array) # c/(f1+f2) -- the narrow-lane wavelength
+            N_float = construct_float_amb(phase_if, phase_model_if, wavelength_nl)
         else:
             amb_int = np.rint((baseline_handle.phase_delay_model-baseline_handle.phase_delays)/baseline_handle.wavelength)
             amb_int_total = np.concatenate((amb_int_total, amb_int))
@@ -1037,13 +1037,9 @@ def redefine_amb_state(sol_type, store_handle, baseline_handles, baselines, ante
                 N_float = construct_float_amb(baseline_handle.cp_diff, \
                             diff_cp_model, const.c/baseline_handle.f1)
         elif sol_type == 'VLBI':
-            if store_handle.iono_free: # get float ambiguity for combination
-                phase_delays = baseline_handle.combination_model(baseline_handle.phase_delays, \
-                                   baseline_hande.phase_delays_dual, combination_type) 
-                phase_delay_model = baseline_handle.phase_delay_model
-                phase_delay_dual_model = baseline_handle.phase_delay_dual_model  
-                phase_delay_model = baseline_handle.combination_model(phase_delay_model, phase_delay_dual_model, combination_type)
-                N_float = construct_float_amb(phase_delays, phase_delay_model, baseline_handle.comb_wavelength)
+            if store_handle.iono_free: # dual-band: ionosphere-free combination, wide-lane fixed at import
+                phase_delays, phase_delay_model, wavelength_nl = baseline_handle.vlbi_phase_obs_model(True)
+                N_float = construct_float_amb(phase_delays, phase_delay_model, wavelength_nl)
             else:
                 N_float = construct_float_amb(baseline_handle.phase_delays, \
                             baseline_handle.phase_delay_model, baseline_handle.wavelength)
@@ -1176,6 +1172,9 @@ def update_baseline_handles_vlbi(store_handle, antenna_handles, baseline_handles
        if store_handle.iono_free:
             baseline_handle.group_delays_dual = baseline_handle.group_delays_dual[bl_idxs]
             baseline_handle.phase_delays_dual = baseline_handle.phase_delays_dual[bl_idxs]
+            if getattr(baseline_handle, 'vlbi_dual_band', False):
+                baseline_handle.coeff_group_a = baseline_handle.coeff_group_a[bl_idxs]
+                baseline_handle.coeff_group_b = baseline_handle.coeff_group_b[bl_idxs]
 
     return baseline_handles
 
@@ -1437,7 +1436,8 @@ def assimilate_amb_state(sol_type, a_fixed, baseline_handles, iono_free):
         slip_slices_arr = baseline_handle.slip_slices_arr
         for idx, slip_slice in enumerate(slip_slices_arr):
             if sol_type == 'VLBI':
-                baseline_handle.phase_delays[slip_slice] = baseline_handle.phase_delays[slip_slice] + wavelength*amb_baseline[idx]
+                # dual-band: both bands, so the ionosphere-free phase moves by one narrow-lane wavelength per integer
+                baseline_handle.add_vlbi_amb(slip_slice, amb_baseline[idx])
             elif sol_type == 'GNSS':
                 if iono_free:
                     baseline_handle.cp_combination[slip_slice] = baseline_handle.cp_combination[slip_slice] \
@@ -1590,6 +1590,11 @@ def recursive_amb_resolution(fixed_solution, state_expanded, bounds, ls_args, so
             elif sol_type == 'VLBI':
                 slip_detected, slips_full, slips_baseline = detect_unresolved_amb_vlbi(store_handle.iono_free, afixed, baseline_handles, combination_type)
             if iterations > max_iter or slips_full == slips_full_last: 
+                break
+            if len(slips_full) > 0.9*len(slips_full_last):
+                # fewer than 10% of the slips went away: re-fixing will not converge (integers no better than random)
+                print(f'cycle slips not decreasing ({len(slips_full_last)} -> {len(slips_full)}); stopping the recursive fix')
+                slips_full_last = slips_full
                 break
             if slips_full==slips_full_last2:
                 if len(slips_full) < len(slips_full_last):
@@ -2204,7 +2209,12 @@ def lstsq_estimation(sol_type, plot_intermediate_results, ref_antenna, store_han
     phase_only = False
     use_amb_state = True
 
-    if store_handle.iono_free: 
+    # dual-band VLBI fringes: wide-lane fixed per observation at import, one narrow-lane ambiguity stage
+    vlbi_iono_free = store_handle.iono_free and sol_type == 'VLBI'
+    if vlbi_iono_free:
+        combination_type = 'IF'
+        print('Executing ionosphere-free float ambiguity solution (wide-lane fixed at import):', flush=True)
+    elif store_handle.iono_free: 
         combination_type = 'WL'
         print('Executing wide-lane float ambiguity solution:', flush=True)
     else: 
@@ -2281,7 +2291,9 @@ def lstsq_estimation(sol_type, plot_intermediate_results, ref_antenna, store_han
             bound_low_expanded, bound_high_expanded = bounds
 
         # Show float ambiguity solution
-        if store_handle.iono_free: 
+        if vlbi_iono_free:
+            sol_name = 'amb_float_IF'
+        elif store_handle.iono_free: 
             sol_name = 'amb_float_WL'
         else:
             sol_name = 'amb_float'
@@ -2294,8 +2306,8 @@ def lstsq_estimation(sol_type, plot_intermediate_results, ref_antenna, store_han
             print('No ambiguites were resolved -- floating point phase solution is the best we can do. Exiting...')
             exit(0)
             
-    # do the ionosphere-free combination and float ambiguity resolution
-    if store_handle.iono_free:
+    # do the ionosphere-free combination and float ambiguity resolution (GNSS: after the wide-lane stage)
+    if store_handle.iono_free and not vlbi_iono_free:
         # generate fixed widelane solution (for debugging purposes)
         state_WL = phfloat_state[:amb_state_idxs.start]
         if mw_direct:
@@ -2455,7 +2467,7 @@ def lstsq_estimation(sol_type, plot_intermediate_results, ref_antenna, store_han
     
     # start preparing fixed ambiguity solution
     end_range_state = len(grdel_state)
-    if store_handle.iono_free:
+    if store_handle.iono_free and not vlbi_iono_free:
         state_apriori_phfix = phfloat_NL_state
     else:
         state_apriori_phfix = phfloat_state
@@ -3106,10 +3118,14 @@ if __name__ == '__main__':
         if args.src_type == 'GNSS':
             if args.fringe_file is not None:
                 baseline_handles, baselines, datetime_array, source_array, point_ra_dec_array, dt_ant, duration_dict = import_data_vlbi(args.fringe_file, \
-                        antenna_names, baselines, rinex_sats, args.key_file)
+                        antenna_names, baselines, rinex_sats, args.key_file, args.iono_free, args.iono_freq)
+            if args.iono_free and not all(getattr(baseline_handle, 'vlbi_dual_band', False) for baseline_handle in baseline_handles):
+                raise ValueError('--iono_free with VLBI data needs dual-band fringes (PIMA --fringe_file)')
             elif args.nc_sim_file is not None:
                 baseline_handles, baselines, datetime_array, source_array, point_ra_dec_array, dt_ant = import_data_nc_sim(args.nc_sim_file, \
                          antenna_names, baselines, args.key_file)
+                if args.iono_free:
+                    raise ValueError('--iono_free with VLBI data needs dual-band fringes (PIMA --fringe_file)')
             elif args.ngs_file is not None:
                 if args.utc2gps is None:
                     raise ValueError('UTC2GPS cannot be none when reading NGS file')
